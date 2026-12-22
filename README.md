@@ -22,7 +22,8 @@ reads what it needs (such as Jack's model) from your own install.
    `loneecho_mp.ini` with IDs lies next to the installer, it uses those.
 
 Open it again any time: it checks GitHub for a newer version and the button turns into UPDATE.
-UNINSTALL removes everything it added. It never replaces the game's own files. Windows may warn
+It also checks that your game is the version the mod supports (3.17.4); if not, update Lone Echo in the
+Meta Horizon app. UNINSTALL removes everything it added. It never replaces the game's own files. Windows may warn
 about it because it isn't signed.
 
 ## Playing

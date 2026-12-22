@@ -59,6 +59,23 @@ static class Mod {
 
     // ---- the game
     public static bool IsGame(string dir) { return !string.IsNullOrEmpty(dir) && File.Exists(Path.Combine(dir, "loneecho.exe")); }
+    // The mod only works with one build of loneecho.exe, known by the build time in its header
+    // (the same check as LE_TIMESTAMP in fakehmd.c). The game has no version in its file properties.
+    const uint GameStamp = 0x5E87A5F2;
+    public const string GameName = "Lone Echo 3.17.4";
+    public static bool RightGame(string dir) {
+        try {
+            using (BinaryReader b = new BinaryReader(new FileStream(Path.Combine(dir, "loneecho.exe"), FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete))) {
+                if (b.ReadUInt16() != 0x5A4D) return false;
+                b.BaseStream.Position = 0x3C;
+                b.BaseStream.Position = b.ReadUInt32();
+                if (b.ReadUInt32() != 0x4550) return false;
+                b.ReadUInt32();
+                return b.ReadUInt32() == GameStamp;
+            }
+        } catch (EndOfStreamException) { return false; }
+    }
+    public const string WrongGame = "This is a different version of the game, and the mod needs " + GameName + ". Update Lone Echo in the Meta Horizon app, then press CHECK AGAIN.";
     public static string Find() {
         List<string> roots = new List<string>();
         try {
@@ -140,6 +157,7 @@ static class Mod {
     // ---- doing it. from = null: the files in this exe
     public static void Install(string dir, Release from, string idRt, string idVo) {
         CheckReady(dir);
+        if (!RightGame(dir)) throw new Exception(WrongGame);
         Dictionary<string, byte[]> files = new Dictionary<string, byte[]>();
         foreach (string d in Dlls) files[d] = from == null ? Res(d) : Download(from, d);   // everything first, then write
         List<string> done = new List<string>();
@@ -296,14 +314,15 @@ class SetupForm : Form {
 
     Version Target { get { return latest != null && latest.Ver > Mod.Carried ? latest.Ver : Mod.Carried; } }
     void ShowState() {
-        bool game = Mod.IsGame(path.Text);
+        bool game = Mod.IsGame(path.Text), right = game && Mod.RightGame(path.Text);
         Version v = game ? Mod.Installed(path.Text) : null, t = Target;
         Put(inst, !game ? "-" : v == null ? "Not installed" : v.Major + v.Minor == 0 && v.Build < 0 ? "An older version" : "Version " + v, v == null ? Look.Dim : Look.Text);
         bool rt = Mod.IsId(idRt), vo = Mod.IsId(idVo);
         Put(online, rt && vo ? "Ready" : rt ? "Rooms only, no voice" : "Not set up (IP address only)", rt && vo ? Look.Teal : Look.Amber);
-        go.Text = v == null ? "INSTALL" : v < t ? "UPDATE TO " + t : v > t ? "INSTALLED" : "REINSTALL";
+        if (game && !right && !busy) Say(Mod.WrongGame, Look.Amber);
+        go.Text = game && !right ? "WRONG GAME VERSION" : v == null ? "INSTALL" : v < t ? "UPDATE TO " + t : v > t ? "INSTALLED" : "REINSTALL";
         go.Fill = v != null && v >= t ? Look.Btn : Look.Go;
-        go.Enabled = game && !busy && !checking && !(v != null && v > t);   // never offer an older version
+        go.Enabled = right && !busy && !checking && !(v != null && v > t);   // never offer an older version
         remove.Enabled = v != null && !busy;
         browse.Enabled = ids.Enabled = !busy;
         again.Enabled = !busy && !checking;
@@ -323,7 +342,7 @@ class SetupForm : Form {
             Put(upd, "Version " + Mod.Carried + " (couldn't reach GitHub)", Look.Amber);
         }
         checking = false;
-        if (Mod.IsGame(path.Text)) {
+        if (Mod.IsGame(path.Text) && Mod.RightGame(path.Text)) {
             Version v = Mod.Installed(path.Text);
             if (v != null && v < Target) Say("There's an update! " + (latest != null && latest.Ver == Target ? FirstLines(latest.Notes) : ""), Look.Teal);
             else if (v != null && v >= Target) Say(latest == null && v > Target ? "Your version is newer than the one in this installer." : "You're up to date.", Look.Teal);
@@ -366,13 +385,13 @@ class SetupForm : Form {
         busy = false;
         ShowState();
     }
-    void Browse() {
+    async void Browse() {
         using (OpenFileDialog d = new OpenFileDialog { Title = "Find loneecho.exe", Filter = "Lone Echo|loneecho.exe" }) {
             if (d.ShowDialog(this) != DialogResult.OK) return;
             path.Text = Path.GetDirectoryName(d.FileName);
             LoadIds();
             Say("", Look.Dim);
-            ShowState();
+            await Check();
         }
     }
     void EditIds() {
