@@ -1,0 +1,12 @@
+build/
+__pycache__/
+tmp/
+*.obj
+*.dll
+*.log
+*.bin
+*.pkl
+*.bmp
+*.radsave
+# never commit settings that hold real Photon App IDs
+*.local.ini
