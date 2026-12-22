@@ -10,3 +10,4 @@ tmp/
 *.radsave
 # never commit settings that hold real Photon App IDs
 *.local.ini
+*.exe

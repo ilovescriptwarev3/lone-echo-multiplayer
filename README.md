@@ -14,6 +14,17 @@ reads what it needs (such as Jack's model) from your own install.
 - **It uses the game's own MULTIPLAYER button** in the main menu.
 - **A fake headset** for testing on a monitor without VR.
 
+## Installing
+
+1. Download **LoneEchoMP-Setup.exe** from this repository's Releases page.
+2. Close Lone Echo, run it, press INSTALL. It finds the game by itself (or use BROWSE).
+3. For room codes and voice chat, press APP IDS and enter your Photon App IDs (see below). If a
+   `loneecho_mp.ini` with IDs lies next to the installer, it uses those.
+
+Open it again any time: it checks GitHub for a newer version and the button turns into UPDATE.
+UNINSTALL removes everything it added. It never replaces the game's own files. Windows may warn
+about it because it isn't signed.
+
 ## Playing
 
 1. One player: MULTIPLAYER > HOST A GAME. Tell your friend the code.
@@ -43,7 +54,8 @@ Needs Windows and Visual Studio with the C++ tools.
 
     build.bat           the mod: build\dinput8.dll
     build_photon.bat    online rooms and voice: build\loneecho_photon.dll (optional)
-    install.bat         copies them into the game (close it first; edit GAME= if yours is elsewhere)
+    build_installer.bat build\LoneEchoMP-Setup.exe, with both files inside (C# compiler from Windows)
+    install.bat         for development: copies the files into the game (edit GAME= if needed)
 
 Without `loneecho_photon.dll` or without App IDs the mod still works, by IP address only (UDP 6800).
 
@@ -62,9 +74,18 @@ Without `loneecho_photon.dll` or without App IDs the mod still works, by IP addr
 | --- | --- |
 | `src/fakehmd` | the mod: menu, networking, sync, Jack, fake headset |
 | `src/photon` | online rooms and voice chat |
-| `installer` | double-click installer to send to a friend with the built files and the ini |
+| `installer` | the installer / updater window (one C# file) |
 | `tools` | test and research scripts (Python with frida, capstone, pefile); many are one-off experiments |
 | `docs/TECHNICAL.md` | how it all works, file formats and engine findings |
+
+## Making a release
+
+1. Raise the number in `version.txt`, run the three build scripts.
+2. Create a GitHub release with the tag `v` + that number and attach `dinput8.dll`,
+   `loneecho_photon.dll` and `LoneEchoMP-Setup.exe` from `build\`. All installers now offer the update.
+
+The installer checks every download against the SHA-256 that GitHub shows for it. Both players should
+use the same version.
 
 ## Not affiliated
 
