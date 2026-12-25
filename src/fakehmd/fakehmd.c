@@ -35,6 +35,12 @@
 #include "ovr112.h"
 #include "mp_net.h"
 #include "mp_jack.h"
+#include "mp_anim.h"
+#include "mp_story.h"
+#include "mp_names.h"
+#include "mp_hands.h"
+#include "mp_bots.h"
+#include "mp_expr.h"
 #include "mp_menu.h"
 
 #pragma comment(lib, "winmm.lib")
@@ -94,17 +100,14 @@ const void* WINAPI Proxy_GetdfDIJoystick(void) {
 
 // ---------------------------------------------------------------- fake HMD state
 static HMODULE g_self;
-static int g_trackingOrigin = 1;  // floor level
+static int g_trackingOrigin = 0;  // eye level, the real default: the game never sets it, and saves made inside a pod need it
 static LARGE_INTEGER g_qpcFreq, g_qpcStart;
 static double g_lastInputTime;
 static float g_headPos[3] = {0, 1.65f, 0};
 static float g_yaw, g_pitch;
-static POINT g_lastMouse;
-static int g_mouseLook;
 static double g_lastSubmit;
 static double g_targetFrame = 1.0 / 60.0;
 static long long g_frames;
-static struct { int reachL, reachR; } g_hands;
 // scripted input (UDP command port), merged with keyboard/mouse
 static struct {
     int handSet[2];
@@ -118,6 +121,7 @@ static struct {
 } g_cmd;
 static ovrSession const g_session = (ovrSession)(uintptr_t)0x4C454D50;  // non-null handle
 
+static double g_buzzT = -1e9;      // when the right controller last had to buzz: the hand touches something (desk.c)
 static double Now(void) {
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
@@ -140,41 +144,15 @@ static ovrQuatf QuatYawPitch(float yaw, float pitch) {
     return q;
 }
 
+static void DeskUpdate(float dt);
+static int DeskHand(int hand, ovrPosef* p);
 static void UpdateInput(void) {
     double t = Now();
     double dt = t - g_lastInputTime;
     if (dt < 0.001) return;
     if (dt > 0.1) dt = 0.1;
     g_lastInputTime = t;
-    if (!GameFocused()) {
-        g_mouseLook = 0;
-        return;
-    }
-    POINT m;
-    GetCursorPos(&m);
-    if (Key(VK_RBUTTON)) {
-        if (g_mouseLook) {
-            g_yaw -= (m.x - g_lastMouse.x) * 0.004f;
-            g_pitch -= (m.y - g_lastMouse.y) * 0.004f;
-            if (g_pitch > 1.5f) g_pitch = 1.5f;
-            if (g_pitch < -1.5f) g_pitch = -1.5f;
-        }
-        g_mouseLook = 1;
-    } else {
-        g_mouseLook = 0;
-    }
-    g_lastMouse = m;
-    float sp = (float)(1.0 * dt);
-    float fx = -sinf(g_yaw), fz = -cosf(g_yaw);  // forward (-Z at yaw 0)
-    float rx = cosf(g_yaw), rz = -sinf(g_yaw);   // right
-    if (Key('W')) { g_headPos[0] += fx * sp; g_headPos[2] += fz * sp; }
-    if (Key('S')) { g_headPos[0] -= fx * sp; g_headPos[2] -= fz * sp; }
-    if (Key('D')) { g_headPos[0] += rx * sp; g_headPos[2] += rz * sp; }
-    if (Key('A')) { g_headPos[0] -= rx * sp; g_headPos[2] -= rz * sp; }
-    if (Key('E')) g_headPos[1] += sp;
-    if (Key('Q')) g_headPos[1] -= sp;
-    g_hands.reachL = Key('Z');
-    g_hands.reachR = Key('C');
+    DeskUpdate((float)dt);
 }
 
 static void RotateVec(ovrQuatf q, const float v[3], float out[3]) {
@@ -232,9 +210,14 @@ static int MouseHand(ovrPosef* p) {
     return 1;
 }
 
+static ovrQuatf QuatMul(ovrQuatf a, ovrQuatf b);
+static void WorldToOvr(const float w[3], ovrQuatf rq, const float rp[3], float out[3]);
+#include "desk.c"
+
 static void HandPose(int hand, ovrPosef* p) {
     if (hand == 1 && MouseHand(p)) return;
-    int reach = (hand ? g_hands.reachR : g_hands.reachL) || g_cmd.reach[hand];
+    if (DeskHand(hand, p)) return;
+    int reach = g_cmd.reach[hand];
     float hy = g_cmd.aimSet[hand] ? g_cmd.aimYaw[hand] : g_yaw;
     float hp = g_cmd.aimSet[hand] ? g_cmd.aimPitch[hand] : (reach ? g_pitch : -0.3f);
     float shoulder[3] = {hand ? 0.2f : -0.2f, -0.3f, 0.0f}, sh[3];
@@ -933,8 +916,10 @@ static void BuildBody(void) {
     }
 }
 
+static int g_botsShown;
+static int g_beamAt = -1;      // the other player's cutter beam: first vertex in g_bv, -1 = off
 static void DrawBodyEye(ID3D11RenderTargetView* rtv, const ovrRecti* vp, const ovrPosef* eye, const ovrFovPort* fov) {
-    if (!rtv || !g_body.valid || g_bvN == 0 || !InitBody()) return;
+    if (!rtv || ((!g_body.valid || g_bvN == 0) && !g_botsShown) || !InitBody()) return;
     // depth buffer matching the eye texture
     ID3D11Resource* res = NULL;
     ID3D11RenderTargetView_GetResource(rtv, &res);
@@ -981,11 +966,13 @@ static void DrawBodyEye(ID3D11RenderTargetView* rtv, const ovrRecti* vp, const o
     ID3D11DeviceContext_OMSetDepthStencilState(g_ctx, g_bds, 0);
     ID3D11DeviceContext_RSSetViewports(g_ctx, 1, &v);
     ID3D11DeviceContext_RSSetState(g_ctx, g_rast);
+    int first = !g_body.valid ? -1 : jack ? g_beamAt : 0;
     if (jack) {
         float eq[4] = {eye->Orientation.x, eye->Orientation.y, eye->Orientation.z, eye->Orientation.w};
         float ep[3] = {eye->Position.x, eye->Position.y, eye->Position.z};
         Jack_Draw(g_ctx, ep, eq, cb, n, f);
-    } else {
+    }
+    if (first >= 0 && first < g_bvN) {
     ID3D11DeviceContext_IASetPrimitiveTopology(g_ctx, D3D11_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     ID3D11DeviceContext_IASetInputLayout(g_ctx, g_bil);
     UINT stride = sizeof(BV), off = 0;
@@ -994,7 +981,7 @@ static void DrawBodyEye(ID3D11RenderTargetView* rtv, const ovrRecti* vp, const o
     ID3D11DeviceContext_VSSetConstantBuffers(g_ctx, 0, 1, &g_bodyCB);
     ID3D11DeviceContext_PSSetShader(g_ctx, g_bps, NULL, 0);
     ID3D11DeviceContext_PSSetConstantBuffers(g_ctx, 0, 1, &g_bodyCB);
-    ID3D11DeviceContext_Draw(g_ctx, g_bvN, 0);
+    ID3D11DeviceContext_Draw(g_ctx, g_bvN - first, first);
     }
     ID3D11DeviceContext_OMSetRenderTargets(g_ctx, 0, NULL, NULL);
     ID3D11DeviceContext1_SwapDeviceContextState(g_ctx1, prev, NULL);
@@ -1172,7 +1159,8 @@ static unsigned long long g_learnLevel;
 static void ResetSyncState(void);
 
 static int IsOwnPart(int i, double now) {
-    return g_isPlayer && (g_isPlayer[i] || g_heldUntil[i] > now);
+    if (Hands_Mine(Names_Actor(i))) return 0;      // held things are not part of the body
+    return g_isPlayer && (g_isPlayer[i] || g_heldUntil[i] > now && Names_Global(i));
 }
 
 static void LearnPlayerParts(const float* W, const float roomPos[3], const MpPose* local,
@@ -1217,7 +1205,7 @@ static void LearnPlayerParts(const float* W, const float roomPos[3], const MpPos
     for (int i = 0; i < MP_MAX_OBJECTS; i++) {
         const float* w = W + i * 12 + 9;
         float* pw = g_prevW + i * 3;
-        if (nref && !g_isPlayer[i] && !(skip && skip[i]) && Dist2(w, local->head.pos) < 2.5f * 2.5f) {
+        if (nref && !g_isPlayer[i] && !(skip && skip[i]) && !Hands_Mine(Names_Actor(i)) && Dist2(w, local->head.pos) < 2.5f * 2.5f) {
             float e[3] = {w[0] - pw[0], w[1] - pw[1], w[2] - pw[2]};
             float el = sqrtf(e[0] * e[0] + e[1] * e[1] + e[2] * e[2]);
             if (el > 0.02f)
@@ -1266,7 +1254,7 @@ static void SendProbes(const float* L, unsigned short cam) {
         for (int k = 0; k < MP_MAX_OBJECTS && n < PROBES; k++) {
             unsigned i = (g_probeCursor += 7919) % MP_MAX_OBJECTS;
             const float* e = L + i * 12;
-            if (i == cam || g_everChanged[i] || IsOwnPart(i, 0)) continue;
+            if (i == cam || !Names_Id(i) || g_everChanged[i] || IsOwnPart(i, 0)) continue;
             float m = fabsf(e[4]) + fabsf(e[5]) + fabsf(e[6]);
             if (!(m > 0.01f && m < 1e5f)) continue;  // unused slots are zero in every level
             pr[n].idx = (unsigned short)i;
@@ -1318,49 +1306,32 @@ static void CopyObj(const MpObj* o, void* ctx) {
 }
 static int g_levelOk = -1;
 
-// What this player is carrying: a transform next to a hand that keeps moving exactly with it.
-// The client sends those to the host and ignores the host's value for them while it holds them.
-typedef struct { float w[3]; unsigned char score; double until; } Carry;
+// What this player is holding (mp_hands.c knows from the game itself), and where it goes for a moment after it was let
+// go. The client sends all parts of it to the host and does not take the host's values for them.
+typedef struct { double until; } Carry;
 static Carry* g_carry;
-static void SendCarried(const float* L, const float* W, unsigned short cam, const MpPose* local, double t) {
-    static float prevHand[2][3];
-    static MpObj out[64];
+static void SendCarried(const float* L, unsigned short cam, double t) {
+    static MpObj out[256];
+    static int idx[256];
+    static double next;
     if (!g_carry) g_carry = (Carry*)calloc(MP_MAX_OBJECTS, sizeof(Carry));
-    float dh[2][3];
-    int moving[2];
-    for (int h = 0; h < 2; h++) {
-        for (int k = 0; k < 3; k++) {
-            dh[h][k] = local->hands[h].pos[k] - prevHand[h][k];
-            prevHand[h][k] = local->hands[h].pos[k];
+    if (!g_carry) return;
+    unsigned act[8];
+    int na = Hands_List(act, 8), n = 0;
+    int send = t >= next;
+    if (send) next = t + 0.05;
+    for (int a = 0; a < na; a++)
+        for (int k = 0, m = Names_OfActor(act[a], idx, 256); k < m; k++) {
+            int i = idx[k];
+            if (i == cam) continue;
+            g_carry[i].until = t + 0.25;
+            if (!send || n >= 256 || !Names_Id(i)) continue;
+            const float* e = L + i * 12;
+            out[n].idx = (unsigned short)i;
+            memcpy(out[n].q, e, 16);
+            memcpy(out[n].p, e + 4, 12);
+            n++;
         }
-        float d = dh[h][0] * dh[h][0] + dh[h][1] * dh[h][1] + dh[h][2] * dh[h][2];
-        moving[h] = d > 0.02f * 0.02f && d < 0.5f * 0.5f;
-    }
-    int n = 0;
-    for (int i = 0; i < MP_MAX_OBJECTS && n < 64; i++) {
-        const float* w = W + i * 12 + 9;
-        Carry* c = &g_carry[i];
-        if (i != cam && !IsOwnPart(i, t)) {
-            for (int h = 0; h < 2; h++) {
-                if (!moving[h] || !(Dist2(w, local->hands[h].pos) < 0.35f * 0.35f)) continue;
-                float err = 0;
-                for (int k = 0; k < 3; k++) err += fabsf((w[k] - c->w[k]) - dh[h][k]);
-                if (err < 0.03f) {
-                    if (c->score < 10) c->score++;
-                    if (c->score >= 3) c->until = t + 1.5;
-                } else if (c->score) c->score--;
-                break;
-            }
-            if (c->until > t) {
-                const float* e = L + i * 12;
-                out[n].idx = (unsigned short)i;
-                memcpy(out[n].q, e, 16);
-                memcpy(out[n].p, e + 4, 12);
-                n++;
-            }
-        }
-        memcpy(c->w, w, 12);
-    }
     if (n) Mp_SendObjects(out, n);
 }
 
@@ -1391,7 +1362,7 @@ static void ObjSyncHost(const MpPose* local) {
         if (g_levelOk == 1) Mp_ForEachObject(0.5, CopyObj, NULL);
         for (int j = 0; j < g_objCopyN; j++) {
             const MpObj* o = &g_objBuf[j];
-            if (o->idx == cam || IsOwnPart(o->idx, t)) continue;
+            if (o->idx == cam || Hands_Mine(Names_Actor(o->idx)) || IsOwnPart(o->idx, t)) continue;
             float* e = L + o->idx * 12;
             float* pv = g_prevLocal + o->idx * 7;
             memcpy(e, o->q, 16);
@@ -1408,15 +1379,26 @@ static void ObjSyncHost(const MpPose* local) {
             for (int k = 0; k < 7; k++)
                 if (fabsf(v[k] - pv[k]) > 1e-4f) ch = 1;
             memcpy(pv, v, sizeof(v));
-            if (!g_objPrimed || i == cam || IsOwnPart(i, t)) continue;
+            if (!g_objPrimed || !ch && !(key && g_everChanged[i])) continue;
+            if (i == cam || !Names_Id(i) || IsOwnPart(i, t)) continue;
             if (ch) g_everChanged[i] = 1;
-            if (!ch && !(key && g_everChanged[i])) continue;
             // until the player's own parts are known, hold back anything right next to us
-            if (!learned && NearPlayer(W + i * 12 + 9, local)) continue;
+            if (!learned && Names_Global(i) && NearPlayer(W + i * 12 + 9, local)) continue;
             g_objBuf[n].idx = (unsigned short)i;
             memcpy(g_objBuf[n].q, v, 16);
             memcpy(g_objBuf[n].p, v + 4, 12);
             n++;
+        }
+        // and slowly everything else (all of it in ~15 s): loose things may drift away in the client's game only
+        static unsigned roll;
+        for (int k = 0, sent = 0; k < MP_MAX_OBJECTS && sent < 24 && n < MP_MAX_OBJECTS; k++) {
+            unsigned i = roll = (roll + 1) % MP_MAX_OBJECTS;
+            if (i == cam || g_everChanged[i] || !Names_Id(i) || IsOwnPart(i, t) || !learned && Names_Global(i)) continue;
+            g_objBuf[n].idx = (unsigned short)i;
+            memcpy(g_objBuf[n].q, L + i * 12, 16);
+            memcpy(g_objBuf[n].p, L + i * 12 + 4, 12);
+            n++;
+            sent++;
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
         return;
@@ -1432,7 +1414,7 @@ static double g_nextLearnTick;
 // Client: apply the host's values every frame, except to our own player parts and what we carry.
 static int LevelsMatch(const MpPose* local, const MpPose* remote) {
     // never in the main menu: one player's clicks must not press the other's buttons
-    int ok = remote && local->level && local->level == remote->level && local->level != MENU_FINGERPRINT;
+    int ok = remote && local->level && (local->level == remote->level || MpStory_SameArea()) && local->level != MENU_FINGERPRINT;
     if (ok != g_levelOk) {
         Log("mp: levels %s the other player's (ours %016llX, theirs %016llX)%s", ok ? "match" : "differ from",
             local->level, remote ? remote->level : 0ull, ok ? "" : " - sync paused");
@@ -1458,8 +1440,8 @@ static void ObjSyncClient(const MpPose* local, const MpPose* remote) {
             g_nextLearnTick = t + 0.1;
             LearnPlayerParts(W, L + cam * 12 + 4, local, g_overridden);
             layoutOk = CheckLayout(L) & LevelsMatch(local, remote);
-            if (layoutOk) SendCarried(L, W, cam, local, t);
         }
+        if (layoutOk) SendCarried(L, cam, t);
         int applied = 0;
         if (!layoutOk) g_objCopyN = 0;
         for (int i = 0; i < g_objCopyN; i++) {
@@ -1576,7 +1558,66 @@ static void NoteFingers(const ovrInputState* in) {
     }
 }
 
+static void StoryFrame(int haveRemote);
+// In big areas every game moves the origin of its world to its own player (levels hang on a root that is shifted, the
+// objects' own values stay the same). Positions go over the network without the shift. It is what most objects'
+// world position differs from their own value by.
+static float g_shift[3];
+static int CmpF(const void* a, const void* b) { float x = *(const float*)a, y = *(const float*)b; return (x > y) - (x < y); }
+static void FindShift(void) {
+    int ids[101];
+    static float d[3][101];
+    uintptr_t la, wa;
+    unsigned short cam;
+    int n = Names_Sample(ids, 101), k = 0;
+    if (n < 9 || !GetArrays(&la, &wa, &cam)) { g_shift[0] = g_shift[1] = g_shift[2] = 0; return; }
+    for (int i = 0; i < n; i++) {
+        float l[3], w[3];
+        if (!ReadSafe(l, la + ids[i] * 48 + 16, 12) || !ReadSafe(w, wa + ids[i] * 48 + 36, 12)) continue;
+        for (int c = 0; c < 3; c++) d[c][k] = w[c] - l[c];
+        k++;
+    }
+    if (k < 9) return;
+    float o[3];
+    for (int c = 0; c < 3; c++) { qsort(d[c], k, 4, CmpF); o[c] = d[c][k / 2]; if (fabsf(o[c]) < 0.01f) o[c] = 0; }
+    if (Dist2(o, g_shift) > 1) Log("mp: the world is shifted by (%.1f %.1f %.1f)", o[0], o[1], o[2]);
+    memcpy(g_shift, o, 12);
+}
+static void ShiftPose(MpPose* p, float by) {
+    for (int c = 0; c < 3; c++) { p->head.pos[c] += g_shift[c] * by; p->hands[0].pos[c] += g_shift[c] * by; p->hands[1].pos[c] += g_shift[c] * by; }
+}
+static void DumpObjects(const char* path);
+static float g_theirHead[3];
+static double g_theirHeadT = -1e9;
+static float g_handAt[2][2][3];   // tests: [ours, theirs][left, right]
+void Mp_HandAt(int whose, int hand, float out[3]) { memcpy(out, g_handAt[whose][hand], 12); }
 // Called once per submitted frame with the local tracking-space poses.
+static void PoseToBody(const MpPose* p, ovrQuatf rq, const float rp[3], BodyPose* b) {
+    ovrQuatf irq = QuatConj(rq);
+    const MpTransform* t[3] = {&p->head, &p->hands[0], &p->hands[1]};
+    float* dst[3] = {b->head, b->hand[0], b->hand[1]};
+    ovrQuatf* dq[3] = {&b->headQ, &b->handQ[0], &b->handQ[1]};
+    for (int i = 0; i < 3; i++) {
+        WorldToOvr(t[i]->pos, rq, rp, dst[i]);
+        ovrQuatf wq = {t[i]->rot[0], t[i]->rot[1], t[i]->rot[2], t[i]->rot[3]};
+        ovrQuatf eq = QuatMul(irq, wq);
+        dq[i]->x = -eq.x; dq[i]->y = eq.y; dq[i]->z = -eq.z; dq[i]->w = eq.w;
+    }
+    ovrQuatf room = {p->room[0], p->room[1], p->room[2], p->room[3]};
+    if (fabsf(room.x) + fabsf(room.y) + fabsf(room.z) + fabsf(room.w) < 0.5f) room = rq;
+    float wup[3], eup[3], yup[3] = {0, 1, 0};
+    RotateVec(room, yup, wup);
+    RotateVec(irq, wup, eup);
+    b->up[0] = -eup[0]; b->up[1] = eup[1]; b->up[2] = -eup[2];
+}
+static void BodyToJack(const BodyPose* b, const MpPose* p, JackPose* j) {
+    memcpy(j->headP, b->head, 12);
+    memcpy(j->headQ, &b->headQ, 16);
+    memcpy(j->handP, b->hand, 24);
+    memcpy(j->handQ, b->handQ, 32);
+    memcpy(j->up, b->up, 12);
+    memcpy(j->curl, p->curl, sizeof(j->curl));
+}
 static void MpFrame(const ovrPosef* head, const ovrPosef* lhand, const ovrPosef* rhand) {
     if (!Mp_Enabled() || !ExeMatches()) return;
     Menu_Frame(head, lhand, rhand, Mp_LevelFingerprint());
@@ -1599,37 +1640,53 @@ static void MpFrame(const ovrPosef* head, const ovrPosef* lhand, const ovrPosef*
     OvrToWorld(lhand, rq, rp, &local.hands[0]);
     OvrToWorld(rhand, rq, rp, &local.hands[1]);
     memcpy(local.curl, g_curl, sizeof(g_curl));
-    Mp_SetLocal(&local);
+    FindShift();
+    MpPose sent = local;
+    ShiftPose(&sent, -1);
+    Mp_SetLocal(&sent);
     DebugOp(&local);
 
     MpPose remote;
     double age = 0;
     char name[16];
     int haveRemote = Mp_GetRemote(&remote, &age, name) && age < 2.0;
+    if (haveRemote) { ShiftPose(&remote, 1); memcpy(g_theirHead, remote.head.pos, 12); g_theirHeadT = Now(); }
+    for (int h = 0; h < 2; h++) { memcpy(g_handAt[0][h], local.hands[h].pos, 12); if (haveRemote) memcpy(g_handAt[1][h], remote.hands[h].pos, 12); }
     if (Mp_IsHost()) {
         LevelsMatch(&local, haveRemote ? &remote : NULL);
         ObjSyncHost(&local);
     } else ObjSyncClient(&local, haveRemote ? &remote : NULL);
-    g_body.valid = 0;
+    MpAnim_Frame(Mp_IsHost(), haveRemote);
+    StoryFrame(haveRemote);
+    Hands_Frame(Mp_IsHost(), haveRemote);
+    DeskSnap(head, rhand, rq, rp);
+    static MpPose bots[MAX_BOTS];
+    MpPose theirs = remote;
+    ShiftPose(&theirs, -1);
+    g_botsShown = Bots_Frame(Mp_IsHost(), &sent, haveRemote ? &theirs : NULL, bots);
+    for (int k = 0; k < g_botsShown; k++) {
+        ShiftPose(&bots[k], 1);
+        BodyPose bp;
+        JackPose jp;
+        PoseToBody(&bots[k], rq, rp, &bp);
+        BodyToJack(&bp, &bots[k], &jp);
+        Jack_Start(Log);
+        Jack_SetPose(1 + k, &jp, Now());
+        if (Bots_Hidden(k)) Jack_Hide(1 + k);          // behind a wall: only its dot
+        if (n < 16) {                                 // a green dot: a bot
+            static const float green[4] = {0.35f, 1.0f, 0.45f, 0.7f};
+            for (int c = 0; c < 3; c++) g_markers[n].pos[c] = bp.head[c] + bp.up[c] * 0.32f;
+            g_markers[n].radius = 0.03f;
+            g_markers[n].flags = 0;
+            memcpy(g_markers[n].color, green, 16);
+            n++;
+        }
+    }
+    for (int k = g_botsShown; k < MAX_BOTS; k++) Jack_Hide(1 + k);
+    g_body.valid = 0; Jack_Hide(0);
     float earL = 1, earR = 1;   // voice chat: from Jack's place in the story, plain elsewhere
     if (haveRemote && local.level != MENU_FINGERPRINT && remote.level != MENU_FINGERPRINT) {
-        // body pose in our tracking space
-        ovrQuatf irq = QuatConj(rq);
-        const MpTransform* t[3] = {&remote.head, &remote.hands[0], &remote.hands[1]};
-        float* dst[3] = {g_body.head, g_body.hand[0], g_body.hand[1]};
-        ovrQuatf* dq[3] = {&g_body.headQ, &g_body.handQ[0], &g_body.handQ[1]};
-        for (int i = 0; i < 3; i++) {
-            WorldToOvr(t[i]->pos, rq, rp, dst[i]);
-            ovrQuatf wq = {t[i]->rot[0], t[i]->rot[1], t[i]->rot[2], t[i]->rot[3]};
-            ovrQuatf eq = QuatMul(irq, wq);
-            dq[i]->x = -eq.x; dq[i]->y = eq.y; dq[i]->z = -eq.z; dq[i]->w = eq.w;
-        }
-        ovrQuatf remRoom = {remote.room[0], remote.room[1], remote.room[2], remote.room[3]};
-        if (fabsf(remRoom.x) + fabsf(remRoom.y) + fabsf(remRoom.z) + fabsf(remRoom.w) < 0.5f) remRoom = rq;
-        float wup[3], eup[3], yup[3] = {0, 1, 0};
-        RotateVec(remRoom, yup, wup);
-        RotateVec(irq, wup, eup);
-        g_body.up[0] = -eup[0]; g_body.up[1] = eup[1]; g_body.up[2] = -eup[2];
+        PoseToBody(&remote, rq, rp, &g_body);
         g_body.valid = 1;
         float rel[3], right[3], xax[3] = {1, 0, 0};
         rel[0] = g_body.head[0] - head->Position.x; rel[1] = g_body.head[1] - head->Position.y; rel[2] = g_body.head[2] - head->Position.z;
@@ -1643,21 +1700,35 @@ static void MpFrame(const ovrPosef* head, const ovrPosef* lhand, const ovrPosef*
             earR = vol * (side < 0 ? 1 + 0.65f * side : 1);
         }
         BuildBody();
+        float bw[2][3], bt[2][3];
+        g_beamAt = -1;
+        if (Hands_Beam(bw[0], bw[1])) {
+            static const float hot[4] = {1.0f, 0.75f, 0.35f, 0.9f};
+            WorldToOvr(bw[0], rq, rp, bt[0]);
+            WorldToOvr(bw[1], rq, rp, bt[1]);
+            g_beamAt = g_bvN;
+            Limb(bt[0], bt[1], 0.006f, hot);
+            Ball(bt[1], 0.02f, hot);
+        }
         Jack_Start(Log);
         JackPose jp;
-        memcpy(jp.headP, g_body.head, 12);
-        memcpy(jp.headQ, &g_body.headQ, 16);
-        memcpy(jp.handP, g_body.hand, 24);
-        memcpy(jp.handQ, g_body.handQ, 32);
-        memcpy(jp.up, g_body.up, 12);
-        memcpy(jp.curl, remote.curl, sizeof(jp.curl));
-        Jack_SetPose(&jp, Now());
+        BodyToJack(&g_body, &remote, &jp);
+        Jack_SetPose(0, &jp, Now());
         // a dot above the head (pinned to the view edge when off-screen) to find them from afar
         static const float col[4] = {0.2f, 0.9f, 1.0f, 0.9f};
         for (int k = 0; k < 3; k++) g_markers[n].pos[k] = g_body.head[k] + g_body.up[k] * 0.32f;
         g_markers[n].radius = 0.045f;
         g_markers[n].flags = 1;
         memcpy(g_markers[n].color, col, 16);
+        n++;
+    }
+    if (DeskPlaying() && n < 16) {
+        float f[3] = {0, 0, -1.6f}, o[3];
+        RotateVec(head->Orientation, f, o);
+        g_markers[n].pos[0] = head->Position.x + o[0]; g_markers[n].pos[1] = head->Position.y + o[1]; g_markers[n].pos[2] = head->Position.z + o[2];
+        g_markers[n].radius = 0.006f;
+        g_markers[n].flags = 0;
+        g_markers[n].color[0] = g_markers[n].color[1] = g_markers[n].color[2] = 1; g_markers[n].color[3] = 0.8f;
         n++;
     }
     g_markerCount = n;
@@ -1826,21 +1897,10 @@ OVR_FN(ovrResult) ovr_GetInputState(ovrSession s, int type, ovrInputState* in) {
     if (!(type & ovrControllerType_Touch)) return 0;
     in->Touches = ovrTouch_LThumbRest | ovrTouch_RThumbRest;
     if (GameFocused()) {
-        if (Key('1')) in->Buttons |= ovrButton_X;
-        if (Key('2')) in->Buttons |= ovrButton_Y;
-        if (Key('3')) in->Buttons |= ovrButton_A;
-        if (Key('4')) in->Buttons |= ovrButton_B;
-        if (Key('M')) in->Buttons |= ovrButton_Enter;
-        in->HandTrigger[0] = Key('F') ? 1.0f : 0.0f;
-        in->HandTrigger[1] = Key('G') ? 1.0f : 0.0f;
-        in->IndexTrigger[0] = Key('R') ? 1.0f : 0.0f;
-        in->IndexTrigger[1] = (Key('T') || Key(VK_SPACE)) ? 1.0f : 0.0f;
         float mu, mv;
         if (Key(VK_LBUTTON) && MousePoint(&mu, &mv)) in->IndexTrigger[1] = 1.0f;
-        in->Thumbstick[0].x = (Key('L') ? 1.0f : 0.0f) - (Key('J') ? 1.0f : 0.0f);
-        in->Thumbstick[0].y = (Key('I') ? 1.0f : 0.0f) - (Key('K') ? 1.0f : 0.0f);
-        in->Thumbstick[1].x = (Key('O') ? 1.0f : 0.0f) - (Key('U') ? 1.0f : 0.0f);
     }
+    if (g_desk.on) DeskButtons(in);
     in->Buttons |= g_cmd.buttons;
     for (int i = 0; i < 2; i++) {
         if (g_cmd.trig[i] > in->IndexTrigger[i]) in->IndexTrigger[i] = g_cmd.trig[i];
@@ -1873,8 +1933,16 @@ OVR_FN(ovrTouchHapticsDesc) ovr_GetTouchHapticsDesc(ovrSession s, int t) {
     ovrTouchHapticsDesc d = {320, 1, 4, 1, 256, 20};
     return d;
 }
-OVR_FN(ovrResult) ovr_SetControllerVibration(ovrSession s, int t, float f, float a) { (void)s; (void)t; (void)f; (void)a; return 0; }
-OVR_FN(ovrResult) ovr_SubmitControllerVibration(ovrSession s, int t, const void* b) { (void)s; (void)t; (void)b; return 0; }
+static long g_buzzN;
+static void Buzz(int t) { if (t & 2) { g_buzzT = Now(); g_buzzN++; } }
+OVR_FN(ovrResult) ovr_SetControllerVibration(ovrSession s, int t, float f, float a) { (void)s; (void)f; if (a > 0.01f) Buzz(t); return 0; }
+OVR_FN(ovrResult) ovr_SubmitControllerVibration(ovrSession s, int t, const void* b) {      // b: {samples, how many, mode}
+    (void)s;
+    const unsigned char* d = b ? *(const unsigned char* const*)b : NULL;
+    int n = b ? *(const int*)((const char*)b + 8) : 0;
+    for (int i = 0; d && i < n && i < 256; i++) if (d[i] > 2) { Buzz(t); break; }
+    return 0;
+}
 OVR_FN(ovrResult) ovr_GetControllerVibrationState(ovrSession s, int t, void* st) {
     (void)s; (void)t;
     if (st) ZeroMemory(st, 8);  // {int RemainingQueueSpace; int SamplesQueued;}
@@ -2151,7 +2219,8 @@ static DWORD WINAPI CommandThread(LPVOID arg) {
         char h[8] = {0};
         float x, y, z, yaw, pitch;
         unsigned mask;
-        int v;
+        int v, sf;
+        char sa[64], sb[64];
         const float D = 3.14159265f / 180.0f;
         EnterCriticalSection(&g_lock);
         if (sscanf(buf, "head %f %f %f %f %f", &x, &y, &z, &yaw, &pitch) == 5) {
@@ -2214,6 +2283,50 @@ static DWORD WINAPI CommandThread(LPVOID arg) {
             g_dbgArg[0] = x; g_dbgArg[1] = y; g_dbgArg[2] = z; InterlockedExchange(&g_dbgOp, 1);
         } else if (strncmp(buf, "where", 5) == 0) {
             InterlockedExchange(&g_dbgOp, 3);
+        } else if (sscanf(buf, "anim %d", &v) == 1) {
+            MpAnim_Enable(v);
+        } else if (strncmp(buf, "objs ", 5) == 0) {
+            DumpObjects(buf + 5);
+        } else if (strncmp(buf, "handsd ", 7) == 0) {
+            Hands_Dump(buf + 7);
+        } else if (strncmp(buf, "keys", 4) == 0) {       // tests: hold these keys ("keys 57 02", hex), "keys" lets go
+            memset(g_desk.keys, 0, sizeof(g_desk.keys));
+            g_desk.test = strncmp(buf, "keys off", 8) != 0;      // "keys off": back to the real ones
+            for (char* q = buf + 4; *q;) { char* e; unsigned long k = strtoul(q, &e, 16); if (e == q) break; g_desk.keys[k & 255] = 1; q = e; }
+        } else if (sscanf(buf, "speed %f", &x) == 1) {
+            MpStory_TestSpeed(x);
+        } else if (sscanf(buf, "bots %d", &v) == 1) {        // tests: that many bots
+            while (Bots_Count() < v && v <= MAX_BOTS) Bots_Add();
+            while (Bots_Count() > v && v >= 0) Bots_Remove();
+        } else if (strncmp(buf, "armpose ", 8) == 0) {   // tests: x y z yaw pitch roll of the left hand while B is held
+            sscanf(buf + 8, "%f %f %f %f %f %f", &g_armPose[0], &g_armPose[1], &g_armPose[2], &g_armPose[3], &g_armPose[4], &g_armPose[5]);
+        } else if (sscanf(buf, "mousemove %f %f", &x, &y) == 2) {
+            g_desk.testDx += x; g_desk.testDy += y;
+        } else if (sscanf(buf, "logevents %d", &v) == 1) {
+            extern int g_logAll;
+            g_logAll = v;
+        } else if (strncmp(buf, "mphost", 6) == 0) {
+            Mp_Host();
+        } else if (sscanf(buf, "mpjoin %63s", sa) == 1) {
+            Mp_Join(sa);
+        } else if (strncmp(buf, "exprs ", 6) == 0) {
+            MpExpr_Dump(buf + 6);
+        } else if (strncmp(buf, "hands ", 6) == 0) {
+            Hands_Test(buf + 6);
+        } else if (strncmp(buf, "systems ", 8) == 0) {
+            MpStory_Systems(buf + 8);
+        } else if (strncmp(buf, "storys ", 7) == 0) {
+            MpStory_Dump(buf + 7);
+        } else if (sscanf(buf, "story %d %d", &v, &sf) == 2) {
+            MpStory_Enable(v, sf);
+        } else if (sscanf(buf, "answer %d", &v) == 1) {
+            MpStory_Answer(v);
+        } else if (strncmp(buf, "chapter ", 8) == 0) {
+            MpStory_Chapter(buf + 8);
+        } else if (sscanf(buf, "loadsave %63s %63s", sa, sb) == 2) {
+            MpStory_Load(sa, sb);
+        } else if (strncmp(buf, "anims ", 6) == 0) {
+            MpAnim_Dump(buf + 6);
         } else if (sscanf(buf, "near %f", &x) == 1) {
             g_dbgArg[0] = x; InterlockedExchange(&g_dbgOp, 4);
         } else if (sscanf(buf, "watch %f", &x) == 1) {
@@ -2414,6 +2527,8 @@ static void StartFakeHmd(void) {
     int port = 47800;
     if (GetEnvironmentVariableA("LONEECHO_FAKEHMD_PORT", portStr, sizeof(portStr))) port = atoi(portStr);
     CreateThread(NULL, 0, CommandThread, (LPVOID)(intptr_t)port, 0, NULL);
+    g_desk.on = 1;
+    CreateThread(NULL, 0, DeskHelpThread, NULL, 0, NULL);
 }
 
 // ---------------------------------------------------------------- which levels are loaded
@@ -2431,7 +2546,43 @@ static unsigned long long Mix64(unsigned long long x) {
     return x;
 }
 
+static int g_loading;                 // levels on their way in
+static double g_loadingT = -1e9;
+double MpLoadingSince(void) {         // when that last changed (now, while something loads); clock = QPC seconds
+    LARGE_INTEGER t;
+    QueryPerformanceCounter(&t);
+    double now = (double)t.QuadPart / g_qpcFreq.QuadPart;
+    return g_loading > 0 && now - g_loadingT < 60 ? now : g_loadingT;
+}
+static void LoadLine(const char* p, const char* end) {
+    for (; p + 28 <= end; p++) {
+        int a = memcmp(p, "] Loading level '", 17) == 0 || memcmp(p, "] Loading dynamic level '", 25) == 0;
+        int b = memcmp(p, "] Finished loading ", 19) == 0, c = memcmp(p, "] Unloading level '", 19) == 0;
+        if (!a && !b && !c) continue;
+        LARGE_INTEGER t;
+        QueryPerformanceCounter(&t);
+        if (a) g_loading++;
+        if (b && g_loading > 0) g_loading--;
+        g_loadingT = (double)t.QuadPart / g_qpcFreq.QuadPart;
+    }
+}
+static DWORD g_levelSince[32];
+int Mp_LevelSettled(unsigned long long level) {
+    int r = 1;
+    EnterCriticalSection(&g_levelLock);
+    for (int k = 0; k < g_levelCount; k++) if (g_levels[k] == level) r = GetTickCount() - g_levelSince[k] > 3000;
+    LeaveCriticalSection(&g_levelLock);
+    return r;
+}
+int Mp_LevelHere(unsigned long long level) {
+    int r = 0;
+    EnterCriticalSection(&g_levelLock);
+    for (int k = 0; k < g_levelCount; k++) r |= g_levels[k] == level;
+    LeaveCriticalSection(&g_levelLock);
+    return r;
+}
 static void LevelLine(const char* p, const char* end) {
+    LoadLine(p, end);
     static const char en[] = "Enabling level '0x", dis[] = "Disabling level '0x";
     for (; p + 34 <= end; p++) {
         int on = memcmp(p, en, sizeof(en) - 1) == 0;
@@ -2449,14 +2600,15 @@ static void LevelLine(const char* p, const char* end) {
         EnterCriticalSection(&g_levelLock);
         int k;
         for (k = 0; k < g_levelCount && g_levels[k] != v; k++) {}
-        if (on && k == g_levelCount && g_levelCount < 32) g_levels[g_levelCount++] = v;
-        if (off && k < g_levelCount) g_levels[k] = g_levels[--g_levelCount];
+        if (on && k == g_levelCount && g_levelCount < 32) { g_levelSince[g_levelCount] = GetTickCount(); g_levels[g_levelCount++] = v; }
+        if (off && k < g_levelCount) { g_levels[k] = g_levels[--g_levelCount]; g_levelSince[k] = g_levelSince[g_levelCount]; }
         unsigned long long fp = 0;
         for (k = 0; k < g_levelCount; k++) fp += Mix64(g_levels[k]);
         g_levelPrint = fp;
         int cnt = g_levelCount;
         LeaveCriticalSection(&g_levelLock);
         Log("mp: level %016llX %s, %d enabled, fingerprint %016llX", v, on ? "enabled" : "disabled", cnt, fp);
+        if (v == 0x6113BD53BD411194ull && on) Desk_NewPlayer();
         p = h;
     }
 }
@@ -2470,8 +2622,172 @@ static BOOL WINAPI Hook_WriteFile(HANDLE f, LPCVOID buf, DWORD n, LPDWORD writte
 
 unsigned long long Mp_LevelFingerprint(void) { return g_levelPrint; }
 
-int MpEvents_Install(void (*logfn)(const char*, ...), int (*allowed)(void));
+int MpEvents_Install(void (*logfn)(const char*, ...), int (*allowed)(void), int (*shared)(unsigned long long));
+float Mp_TheirDistance(unsigned actor) {
+    float w[3];
+    int i = Names_ActorIndex(actor);
+    if (Now() - g_theirHeadT > 1 || g_levelOk != 1 || i < 0 || !Mp_WorldPos(i, w)) return -1;
+    return sqrtf(Dist2(w, g_theirHead));
+}
+int Mp_Together(void) { return g_levelOk == 1; }
+void Mp_WorldShift(float out[3]) { memcpy(out, g_shift, 12); }
+int Mp_WorldPos(int i, float out[3]);
+int Mp_LocalPos(int i, float out[7]) {
+    uintptr_t la, wa;
+    unsigned short cam;
+    return GetArrays(&la, &wa, &cam) && ReadSafe(out, la + i * 48, 28);
+}
+int Mp_WorldPos(int i, float out[3]) {
+    uintptr_t la, wa;
+    unsigned short cam;
+    return GetArrays(&la, &wa, &cam) && ReadSafe(out, wa + i * 48 + 36, 12);
+}
 static int EventsAllowed(void) { return g_levelOk == 1; }
+// Client, game thread: put loose things where the host has them.
+static struct { int idx; float q[4], p[3]; } g_bodyWant[2048];
+static int g_bodyN;
+static void WantBody(const MpObj* o, void* ctx) {
+    (void)ctx;
+    if (g_bodyN >= 2048 || !Names_HasBody(o->idx)) return;
+    g_bodyWant[g_bodyN].idx = o->idx;
+    memcpy(g_bodyWant[g_bodyN].q, o->q, 16);
+    memcpy(g_bodyWant[g_bodyN++].p, o->p, 12);
+}
+// Client, game thread, between the steps of a frame: scripts have moved things their way, the world matrices are not
+// made yet. (ObjSyncClient does the same once per picture; characters that a script moves need it here.)
+static MpObj* g_midBuf;
+static int g_midN;
+static void CopyMid(const MpObj* o, void* ctx) { (void)ctx; if (g_midN < MP_MAX_OBJECTS) g_midBuf[g_midN++] = *o; }
+void Mp_GameMid(void) {
+    if (g_levelOk != 1 || !Mp_IsHost() && g_layoutOk != 1) return;
+    uintptr_t la, wa;
+    unsigned short cam;
+    double t = Now();
+    if (!GetArrays(&la, &wa, &cam)) return;
+    if (!g_midBuf) g_midBuf = (MpObj*)calloc(MP_MAX_OBJECTS, sizeof(MpObj));
+    if (!g_midBuf) return;
+    g_midN = 0;
+    Mp_ForEachObject(Mp_IsHost() ? 0.4 : 3.0, CopyMid, NULL);
+    __try {
+        for (int i = 0; i < g_midN; i++) {
+            const MpObj* o = &g_midBuf[i];
+            if (o->idx == cam || IsOwnPart(o->idx, t) || (g_carry && g_carry[o->idx].until > t)) continue;
+            float* e = (float*)la + o->idx * 12;
+            memcpy(e, o->q, 16);
+            memcpy(e + 4, o->p, 12);
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {}
+}
+static long g_bodyMoves;
+// World matrices: three rows = where the object's own x, y and z point, then its place.
+static void QuatRows(const float* q, float m[9]) {
+    float x = q[0], y = q[1], z = q[2], w = q[3];
+    m[0] = 1 - 2 * (y * y + z * z); m[1] = 2 * (x * y + z * w); m[2] = 2 * (x * z - y * w);
+    m[3] = 2 * (x * y - z * w); m[4] = 1 - 2 * (x * x + z * z); m[5] = 2 * (y * z + x * w);
+    m[6] = 2 * (x * z + y * w); m[7] = 2 * (y * z - x * w); m[8] = 1 - 2 * (x * x + y * y);
+}
+static void RowsQuat(const float m[9], float* q) {
+    float t = m[0] + m[4] + m[8];
+    if (t > 0) { float s = sqrtf(t + 1) * 2; q[3] = s / 4; q[0] = (m[5] - m[7]) / s; q[1] = (m[6] - m[2]) / s; q[2] = (m[1] - m[3]) / s; }
+    else if (m[0] > m[4] && m[0] > m[8]) { float s = sqrtf(1 + m[0] - m[4] - m[8]) * 2; q[3] = (m[5] - m[7]) / s; q[0] = s / 4; q[1] = (m[3] + m[1]) / s; q[2] = (m[6] + m[2]) / s; }
+    else if (m[4] > m[8]) { float s = sqrtf(1 + m[4] - m[0] - m[8]) * 2; q[3] = (m[6] - m[2]) / s; q[0] = (m[3] + m[1]) / s; q[1] = s / 4; q[2] = (m[7] + m[5]) / s; }
+    else { float s = sqrtf(1 + m[8] - m[0] - m[4]) * 2; q[3] = (m[1] - m[3]) / s; q[0] = (m[6] + m[2]) / s; q[1] = (m[7] + m[5]) / s; q[2] = s / 4; }
+}
+static int SameTurn(uintptr_t w, const float* q) {
+    float m[9], r[9], d = 0;
+    if (!ReadSafe(m, w, 36)) return 1;
+    QuatRows(q, r);
+    for (int i = 0; i < 9; i++) d += fabsf(m[i] - r[i]);
+    return d < 0.05f;
+}
+// From "where it is on its parent" to "where it is in the world", for an object that is at L on its parent now.
+static int ThroughParent(const float* L, uintptr_t w, float pos[3], float quat[4]) {
+    float W[12], l[9], P[9], o[3], t[9], r[9];
+    if (!ReadSafe(W, w, 48)) return 0;
+    for (int i = 0; i < 3; i++) { float n = W[i * 3] * W[i * 3] + W[i * 3 + 1] * W[i * 3 + 1] + W[i * 3 + 2] * W[i * 3 + 2]; if (n < 0.9f || n > 1.1f) return 0; }
+    QuatRows(L, l);
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) P[i * 3 + j] = l[i] * W[j] + l[3 + i] * W[3 + j] + l[6 + i] * W[6 + j];   // inverse(l) * W
+    for (int j = 0; j < 3; j++) o[j] = W[9 + j] - g_shift[j] - (L[4] * P[j] + L[5] * P[3 + j] + L[6] * P[6 + j]);
+    float p[3] = {pos[0], pos[1], pos[2]};
+    for (int j = 0; j < 3; j++) pos[j] = o[j] + p[0] * P[j] + p[1] * P[3 + j] + p[2] * P[6 + j];
+    QuatRows(quat, t);
+    for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) r[i * 3 + j] = t[i * 3] * P[j] + t[i * 3 + 1] * P[3 + j] + t[i * 3 + 2] * P[6 + j];
+    RowsQuat(r, quat);
+    return 1;
+}
+void Mp_GameTick(void) {
+    static double next, last;
+    static struct { float p[3]; double t; } *seen;    // the host's last position, for the speed
+    double t = Now();
+    if (t < next || g_levelOk != 1 || !Mp_IsHost() && g_layoutOk != 1) return;
+    next = t + 0.05;
+    uintptr_t la, wa;
+    unsigned short cam;
+    if (!GetArrays(&la, &wa, &cam)) return;
+    if (!seen) seen = calloc(MP_MAX_OBJECTS, sizeof(*seen));
+    if (!seen) return;
+    g_bodyN = 0;
+    Mp_ForEachObject(0.4, WantBody, NULL);
+    for (int i = 0; i < g_bodyN; i++) {
+        int k = g_bodyWant[i].idx;
+        float L[7], w[3], sp[3] = {0, 0, 0};
+        const float* p = g_bodyWant[i].p;
+        if (k == cam || IsOwnPart(k, t) || (g_carry && g_carry[k].until > t)) continue;
+        if (!ReadSafe(L, la + k * 48, 28) || !ReadSafe(w, wa + k * 48 + 36, 12)) continue;
+        for (int c = 0; c < 3; c++) w[c] -= g_shift[c];
+        float want[3], wq[4];
+        int hangs = Dist2(L + 4, w) > 4e-4f || !SameTurn(wa + k * 48, L);
+        memcpy(want, p, 12);
+        memcpy(wq, g_bodyWant[i].q, 16);
+        if (hangs && !ThroughParent(L, wa + k * 48, want, wq)) continue;
+        double dt = t - seen[k].t;
+        if (dt > 0.02 && dt < 1.0) for (int c = 0; c < 3; c++) sp[c] = (float)((want[c] - seen[k].p[c]) / dt);
+        memcpy(seen[k].p, want, 12);
+        seen[k].t = t;
+        if (sp[0] * sp[0] + sp[1] * sp[1] + sp[2] * sp[2] > 400) sp[0] = sp[1] = sp[2] = 0;
+        float dq = fabsf(L[0] * g_bodyWant[i].q[0] + L[1] * g_bodyWant[i].q[1] + L[2] * g_bodyWant[i].q[2] + L[3] * g_bodyWant[i].q[3]);
+        if (Dist2(w, want) < (hangs ? 0.01f * 0.01f : 0.03f * 0.03f) && dq > (hangs ? 0.9998f : 0.999f)) continue;
+        float at[3] = {want[0] + g_shift[0], want[1] + g_shift[1], want[2] + g_shift[2]};
+        int r = Names_MoveBody(k, at, wq, sp);
+        if (r > 0) g_bodyMoves++;
+        static int bad;
+        if (r < 0 && !bad++) Log("mp: moving a physics object faulted");
+    }
+    if (t - last > 15) { if (g_bodyMoves) Log("mp: %ld corrections of loose objects", g_bodyMoves); g_bodyMoves = 0; last = t; }
+}
+static void DumpObjects(const char* path) {   // tests: {u32 name, float q[4], p[3], world[3]} of every named object
+    uintptr_t la, wa;
+    unsigned short cam;
+    FILE* f = fopen(path, "wb");
+    if (!f) return;
+    if (GetArrays(&la, &wa, &cam))
+        for (int i = 0; i < MP_MAX_OBJECTS; i++) {
+            struct { unsigned id; float v[10]; } o;
+            o.id = Names_Id(i);
+            if (!o.id || !ReadSafe(o.v, la + i * 48, 28) || !ReadSafe(o.v + 7, wa + i * 48 + 36, 12)) continue;
+            for (int c = 0; c < 3; c++) o.v[7 + c] -= g_shift[c];
+            fwrite(&o, sizeof(o), 1, f);
+        }
+    fclose(f);
+}
+static void StoryFrame(int haveRemote) {
+    unsigned long long lv[32];
+    EnterCriticalSection(&g_levelLock);
+    int n = g_levelCount;
+    memcpy(lv, g_levels, sizeof(lv));
+    LeaveCriticalSection(&g_levelLock);
+    MpStory_Frame(Mp_IsHost(), haveRemote, Mp_LevelFingerprint(), lv, n);
+}
+// Does this level run in both games? Then its buttons and triggers count for both, even while one of us has
+// already loaded the next area. Not the menu, and not the global level (its messages are about one player).
+static int LevelShared(unsigned long long level) {
+    if (level == 0xAC360E41E4EDE056ull || level == 0x6113BD53BD411194ull) return 0;
+    int here = 0;
+    EnterCriticalSection(&g_levelLock);
+    for (int k = 0; k < g_levelCount; k++) here |= g_levels[k] == level;
+    LeaveCriticalSection(&g_levelLock);
+    return here && MpStory_RemoteHasLevel(level);
+}
 
 BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     (void)reserved;
@@ -2490,12 +2806,19 @@ BOOL WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
         ModPath("loneecho_mp.ini", path);
         GetEnvironmentVariableA("LONEECHO_MP_INI", path, sizeof(path));   // tests: separate settings per copy
         Menu_Init(Log);
+        Bots_Init((unsigned char*)GetModuleHandleA(NULL), Log);
         int mp = Mp_Init(path, Log);
         if (mp) {
             int ok = HookIat(GetModuleHandleA(NULL), "KERNEL32.dll", "WriteFile", (void*)Hook_WriteFile,
                              (void**)&g_realWriteFile);
             Log("mp: level tracking %s", ok ? "on" : "FAILED");
-            if (ExeMatches()) MpEvents_Install(Log, EventsAllowed);
+            if (ExeMatches()) {
+                MpEvents_Install(Log, EventsAllowed, LevelShared);
+                MpAnim_Install(Log, EventsAllowed);
+                MpStory_Install(Log);
+                Hands_Install(Log);
+                MpExpr_Install(Log);
+            }
         }
         if (GetEnvironmentVariableA("LONEECHO_FAKEHMD", v, sizeof(v)) && v[0] == '1') {
             StartFakeHmd();

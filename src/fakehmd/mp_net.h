@@ -29,7 +29,9 @@ typedef struct {
 } MpObj;
 #pragma pack(pop)
 
+#define MP_VERSION 7  // both players need the same version
 int Mp_IsHost(void);
+void Mp_SendRaw(const void* d, int n);   // any other packet (animation), unreliable
 void Mp_SendObjects(const MpObj* objs, int n);
 // Host: a sample of transforms that never moved, so the client can check it has the same world.
 void Mp_SendProbes(const MpObj* objs, int n);

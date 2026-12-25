@@ -45,7 +45,8 @@ static BYTE* g_texData[NMAT][5];
 static DWORD g_texSize[NMAT][5];
 static int g_parent[NBONE];
 static float g_restQ[NBONE][4], g_restP[NBONE][3];
-static float g_skinR[NBONE][9], g_skinT[NBONE][3];   // model rest -> tracking space
+static int g_shown[JACKS];
+static float g_skinR[JACKS][NBONE][9], g_skinT[JACKS][NBONE][3];   // model rest -> tracking space
 static int g_posed;
 
 // ------------------------------------------------------------------ files
@@ -375,13 +376,16 @@ int Jack_Ready(ID3D11Device* dev) {
 static void FlipP(float* o, const float* p) { o[0] = -p[0]; o[1] = p[1]; o[2] = -p[2]; }
 static void FlipQ(float* o, const float* q) { o[0] = -q[0]; o[1] = q[1]; o[2] = -q[2]; o[3] = q[3]; }
 
-void Jack_SetPose(const JackPose* in, double now) {
+void Jack_Hide(int who) { g_shown[who] = 0; }
+void Jack_SetPose(int who, const JackPose* in, double now) {
     if (g_state < 2) return;
+    float (*skinR)[9] = g_skinR[who], (*skinT)[3] = g_skinT[who];
     static float D[NBONE][9], P[NBONE][3];
     static char fixed[NBONE];
-    static float bodyF[3], curl[2][3];
+    static float bodyFs[JACKS][3], curls[JACKS][2][3];
+    static double lasts[JACKS];
+    float *bodyF = bodyFs[who], (*curl)[3] = curls[who];
     float bend[NBONE] = {0};
-    static double last;
     float eye[3], hq[4], H[9], U[3], F[3], X[3], B[9], v[3];
     FlipP(eye, in->headP);
     FlipQ(hq, in->headQ);
@@ -392,8 +396,8 @@ void Jack_SetPose(const JackPose* in, double now) {
     // the body turns with the head's heading, a little behind it
     Mad(F, hf, U, -Dot(hf, U));
     if (Norm(F) < 0.25f) { Mad(F, hu, U, -Dot(hu, U)); if (Dot(hf, U) > 0) { F[0] = -F[0]; F[1] = -F[1]; F[2] = -F[2]; } Norm(F); }
-    float dt = (float)(now - last);
-    last = now;
+    float dt = (float)(now - lasts[who]);
+    lasts[who] = now;
     if (dt > 0 && dt < 0.5f && Dot(bodyF, bodyF) > 0.5f) {
         // angle from the head's heading back to where the body was, shrinking; never more than 55 deg
         float old[3], side[3];
@@ -405,7 +409,7 @@ void Jack_SetPose(const JackPose* in, double now) {
             for (int i = 0; i < 3; i++) F[i] = F[i] * cosf(ang) + side[i] * sinf(ang);
         }
     }
-    memcpy(bodyF, F, sizeof(F));
+    memcpy(bodyF, F, 12);
     float ck = dt > 0 && dt < 0.5f ? 1 - expf(-dt * 18.0f) : 1;   // smooth the 30 Hz packets
     for (int s = 0; s < 2; s++) {
         for (int k = 0; k < 3; k++) curl[s][k] += (in->curl[s][k] - curl[s][k]) * ck;
@@ -518,22 +522,23 @@ void Jack_SetPose(const JackPose* in, double now) {
         float r[3];
         MVec(r, D[i], g_restP[i]);
         Sub(r, P[i], r);
-        for (int c = 0; c < 3; c++) { g_skinR[i][c] = -D[i][c]; g_skinR[i][3 + c] = D[i][3 + c]; g_skinR[i][6 + c] = -D[i][6 + c]; }
-        g_skinT[i][0] = -r[0]; g_skinT[i][1] = r[1]; g_skinT[i][2] = -r[2];
+        for (int c = 0; c < 3; c++) { skinR[i][c] = -D[i][c]; skinR[i][3 + c] = D[i][3 + c]; skinR[i][6 + c] = -D[i][6 + c]; }
+        skinT[i][0] = -r[0]; skinT[i][1] = r[1]; skinT[i][2] = -r[2];
     }
+    g_shown[who] = 1;
     g_posed = 1;
 }
 
 // ------------------------------------------------------------------ draw
-void Jack_Draw(ID3D11DeviceContext* ctx, const float eyeP[3], const float eyeQ[4], const float proj[4], float zn, float zf) {
+static void DrawOne(int who, ID3D11DeviceContext* ctx, const float eyeP[3], const float eyeQ[4], const float proj[4], float zn, float zf) {
     static float bones[NBONE][12];
     float V[9];
     QToM(V, eyeQ);
     MTrans(V, V);
     for (int i = 0; i < NBONE; i++) {
         float R[9], t[3];
-        MMul(R, V, g_skinR[i]);
-        Sub(t, g_skinT[i], eyeP);
+        MMul(R, V, g_skinR[who][i]);
+        Sub(t, g_skinT[who][i], eyeP);
         MVec(t, V, t);
         for (int r = 0; r < 3; r++) { memcpy(bones[i] + r * 4, R + r * 3, 12); bones[i][r * 4 + 3] = t[r]; }
     }
@@ -568,4 +573,7 @@ void Jack_Draw(ID3D11DeviceContext* ctx, const float eyeP[3], const float eyeQ[4
         ID3D11DeviceContext_PSSetShaderResources(ctx, 0, 5, g_srv[p->mat]);
         ID3D11DeviceContext_DrawIndexed(ctx, p->count, p->start, 0);
     }
+}
+void Jack_Draw(ID3D11DeviceContext* ctx, const float eyeP[3], const float eyeQ[4], const float proj[4], float zn, float zf) {
+    for (int k = 0; k < JACKS; k++) if (g_shown[k]) DrawOne(k, ctx, eyeP, eyeQ, proj, zn, zf);
 }

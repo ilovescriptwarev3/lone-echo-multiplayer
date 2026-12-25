@@ -10,9 +10,11 @@ reads what it needs (such as Jack's model) from your own install.
 - **Online rooms with a 5-letter code.** Or connect straight to an IP address.
 - **Voice chat** that comes from where your friend is standing, with a mute button.
 - **You see each other as Jack**: head, hands and fingers follow the other player.
-- **Doors, buttons, story steps and moving objects are synced.**
+- **The story is synced**: voice lines, areas, the host's dialogue answers, Liv and the robots, doors, buttons,
+  cut panels, plugs, levers and things you carry. A friend who joins late gets the host's save and catches up.
+- **Bots**: the host can add up to three Jacks that roam around.
 - **It uses the game's own MULTIPLAYER button** in the main menu.
-- **A fake headset** for testing on a monitor without VR.
+- **Keyboard and mouse mode**: play on a monitor without a headset.
 
 ## Installing
 
@@ -30,24 +32,47 @@ about it because it isn't signed.
 
 1. One player: MULTIPLAYER > HOST A GAME. Tell your friend the code.
 2. The other: MULTIPLAYER > JOIN A GAME, type the code, JOIN.
-3. Both: SINGLEPLAYER, and load the same part of the story.
+3. The host: SINGLEPLAYER, and start or load the story. The friend can stay in the main menu and is brought to
+   the host's place with a copy of the host's save (in its own slot, `mp_host`; your own saves are not touched).
+
+Bots: the host presses ADD BOT in that menu, or F2 while playing (F3 removes one). They are company only: they
+open nothing and don't count for the story.
 
 Mute with the MICROPHONE button in that menu or with F9. The microphone is only open while a friend
 is in the room and you are not muted. Voice needs a room code; direct connections have none.
+
+### Without a headset
+
+Run `play_on_monitor.bat` from this repository (change the path in it if your game is somewhere else).
+F1 shows all keys in the game. The main ones:
+
+| Key | What it does |
+| --- | --- |
+| Mouse, W A S D, Space / Shift | look, fly, up / down |
+| Right mouse | point; held on a button it presses it |
+| Right + left mouse | grab (F = left hand) |
+| Left mouse | use the tool in your hand |
+| T (hold), then 1-4 | show the replies and pick one |
+| 1-4, 5 | tools, put the tool away |
+| B (hold) | look at the computer on your left arm |
+| Q / E, C / V | thrusters, boost / brake |
+| Esc or M, Tab | menu, free the mouse |
 
 ## State of the project
 
 Early and experimental. Back up your saves (`_local\saves` in the game folder) first.
 
-Tested so far only with two copies on one PC, using the fake headset and test tones for voice: rooms,
-reconnecting, voice and mute, both players in the story, story steps, and an M-205 door (over a
-direct connection).
+Tested so far only with two copies on one PC in keyboard mode, with test tones for voice: rooms, reconnecting,
+voice and mute, the start of every chapter with both players, dialogue answers, carrying and throwing things,
+plugs, levers, cutting, dying, joining late, bots, and the tutorial up to the end of the scanner lesson (hosting).
 
-Not tested yet: two real PCs, a real headset, a real microphone, the F9 key, and carrying objects as
-the joining player.
+Not tested yet: two real PCs, a real headset, a real microphone, and playing the later missions through to the end.
 
-Limits: two players per game. Both must be in the same part of the story to see each other. Fingers
-don't wrap around held objects, and Jack's legs don't move.
+Known problems: the joining game crashed once while entering a room in one of four tries; joining again worked.
+
+Limits: two players per game, plus bots. Fingers don't wrap around held objects, and Jack's legs don't move.
+
+**Both players need the same version of the mod.** 0.2.0 can't play with 0.1.x.
 
 ## Building
 
@@ -73,7 +98,7 @@ Without `loneecho_photon.dll` or without App IDs the mod still works, by IP addr
 
 | Folder | What it is |
 | --- | --- |
-| `src/fakehmd` | the mod: menu, networking, sync, Jack, fake headset |
+| `src/fakehmd` | the mod: menu, networking, sync, Jack, bots, keyboard mode |
 | `src/photon` | online rooms and voice chat |
 | `installer` | the installer / updater window (one C# file) |
 | `tools` | test and research scripts (Python with frida, capstone, pefile); many are one-off experiments |

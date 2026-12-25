@@ -25,7 +25,7 @@ so later sections win over earlier ones. RVA = offset from the exe's load addres
 
 ## Object sync (host -> client), 2026-12-21
 - The engine keeps every object's local transform in a 60,000-entry pool (camera node owner +0x28;
-  world 3x4 matrices at owner +0x48). Two games loaded from the same save use identical indices
+  world 3x4 matrices at owner +0x48). (Wrong for a client that joined: see "Whole story") Two games loaded from the same save use identical indices
   (only 13 of 60,000 entries differed, all player/robot motion).
 - Host (`host=1` / LONEECHO_MP_HOST=1) scans the pool at 10 Hz and sends changed entries, plus once a
   second every entry that has ever changed. Client re-applies every override received in the last
@@ -133,10 +133,136 @@ so later sections win over earlier ones. RVA = offset from the exe's load addres
   reconnect from saved settings, host crash and return. NOT tested: a real microphone, F9, two PCs, a
   headset, the M-205 door over Photon (the test finger missed the button).
 
-## Playing on the monitor
+## Animation sync (host -> client), 2026-12-22  (src/fakehmd/mp_anim.c)
 
-`play_on_monitor.bat` starts the game with the fake headset. The window shows the headset's left eye
-including everything the mod draws (Present hook). Main menu: point with the mouse, left click.
-Elsewhere: hold right mouse to look, WASD/QE move, Space/T right trigger, G right grip, C/Z reach.
-One copy runs in full quality; `tools/two_copies.ps1` lowers it for two. `LONEECHO_MP_INI` picks
-another settings file (needed when two copies share the folder).
+- Liv (body 221 joints, head 445 face shapes), robots, screens and doors take the host's finished pose.
+  Actor of Liv = 1d6d5746a7f89a9f, M-205 door = 7673f5ac3d3aa6ac, the player's own Jack = 3f69cb294349a470
+  (never synced). An instance is identified by actor hash + component hash, the same in both games.
+- CAnimationCS (vtable RVA 0xbc3028): instances at +0xf0 (0xC0 each, +8 controller), created in RVA 0x2bbf30.
+  Tree = controller+0x18, pose stack = tree+0x28. RVA 0x93c660 runs the blend commands; when it returns,
+  entry 0 ([stack+0x1c0][0]) is the final local pose: +8 floats, +0x10 joints {quat, pos, scale},
+  +0x28/38/48/58 "channel is set" bits; counts at [stack+0x40] +0x70 / +0xa8. tree+0x56c |= 5 wakes a
+  sleeping instance.
+- Host: 15 updates/s, changed channels (3 repeats), everything that ever moved again every 2 s, and every 6 s
+  also things that never moved (a door opened before the friend joined). 40-50 KB/s in the intro with Liv.
+- Client: smoothed (50 ms) and written in the same place, so skinning and door collision follow by themselves.
+- Only while both games have the same levels loaded. Packet version 4: both players need the same build.
+- Event sync fix: an event ran again every frame on script buses beyond the 8th (534 replays for 6 events).
+- Verified with two copies on one PC. Client seconds behind in its own story, sync off -> on: Liv's body 75 -> 6
+  degrees average, 12.7 -> 0.14 m worst joint. M-205 door opened before the client joined: opens on the
+  client, can be flown through; blocked with sync off.
+- Which story step each game is at: see "Story sync".
+
+## Playing on the monitor (src/fakehmd/desk.c)
+
+`play_on_monitor.bat` starts the game without a headset. F1 shows this list in the game.
+
+| Key | What it does |
+| --- | --- |
+| Mouse | look around |
+| W A S D | fly |
+| Space / Shift | up / down |
+| Ctrl | faster |
+| Right mouse | point with the right hand; held on a button, the finger pushes it by itself |
+| Right + left mouse | grab; stays closed while left is held |
+| Left mouse | trigger: use the tool in your hand |
+| F or middle mouse | grab with the left hand |
+| Mouse wheel (or arrow up / down) | hand further away / closer |
+| T (hold) | the game's "dialogue button": shows the replies above the left wrist |
+| 1 2 3 4 | tools; while someone waits for an answer: pick that answer |
+| 5 | put the tool away |
+| B (hold) | look at the computer on the left forearm; right mouse presses its buttons |
+| F2 / F3 | host: add / remove a bot |
+| L | helmet lamp |
+| Q / E | left / right thruster (the tutorial asks for them) |
+| C / V | boost / brake |
+| Arrow left / right | turn |
+| Esc or M | menu |
+| Tab | free the mouse |
+| R | look straight ahead |
+| F9 | mute your voice |
+
+Replies (2026-12-23): the scene system (mp_story.c, MpStory_PickLine) holds the lines of the dialogue window; 1-4 pick from it. Topics ("Speak to ...")
+are not in it: the finger pokes the line. The window opens above the left wrist 0.25 s after T, so that it is always in the same place.
+The fake headset reports its height from the EYES (tracking origin 0), as a real one does here: the game never sets the origin, and a save made
+inside a pod (C-111) otherwise loads with Jack 1.6 m too high.
+
+While pointing, the dialogue window or the arm is up, Jack brakes and holds still. The fingertip is on the crosshair at every distance.
+
+Buttons (2026-12-23): every button (holo-buttons, holo-table points, arm computer) is an instance of CR14ButtonInteractCS, a box as thin as
+1.4 cm (mp_hands.c, RVA_VT_BUTTON). Right mouse sends the fingertip exactly to the one nearest to the crosshair and keeps it there. The place that
+touches is 2.5 cm right of the hand, 4.2 cm below and 8 cm in front of it. Tools shoot 12.6 degrees below the hand; they are aimed at what is under the crosshair (Bots_Sight). Tool 2 = cutter, 3 = scanner.
+
+Scanner (2026-12-23): 3, crosshair on a thing, hold the left mouse button for a second. Its name hangs next to the right hand with a yellow arc:
+look at the arc, hold F and turn away to pull it open. 5 puts the scanner away. The I/O port of the lesson is the 5 cm green socket low on the side
+of the console. The names only appear when the game knows which hand has the scanner, and it learns that from the button on the wrist: the first 3
+after loading makes the left finger press it (desk.c, tap; the button is pressed from its +z side). Lesson played to "Calibration module complete" with keys only, while hosting.
+CR14SliderCS (0xc45a88): the slider on the wrist, moved by an index fingertip within 8.5 mm; it is not the label.
+
+## Bots (src/fakehmd/mp_bots.c)
+
+The host can add up to three bots: multiplayer menu -> HOST A GAME -> ADD BOT, or F2 while playing. They are Jacks that roam around
+near the host: fly to free places, look around, wave, follow one of the players for a while and find their way back along the
+host's trail when they are left behind. The host's game moves them and sends them to the friend ('LEMB', 20 times a second), so both
+see the same. They are only pictures: they open nothing, press nothing, and do not count for the story. Walls: the game's own ray
+(RVA 0x1bd050, see the top of the file). Test commands: `bots 2`, `speed 2.5` (whole game faster), log lines "bots:".
+
+In the menus: point with the mouse, left click. Moving sets the player's speed with the game's own function, so walls stop you.
+`tools/two_copies.ps1` lowers the quality for two copies on one PC. `LONEECHO_MP_INI` picks another settings file.
+Tests: command port `keys 57 20` holds W and Space (hex key codes), `keys` lets go, `mousemove dx dy`.
+
+## Story sync (2026-12-22): voice lines and areas (src/fakehmd/mp_story.c, addresses at the top of the file)
+- Every spoken line goes through the script node PlayDialogue (start 0x360ba0, tick 0x360f30). The host numbers the
+  lines it starts and sends them (acknowledged); the client plays each one at once. The client's own script node then
+  counts as said (line already played) or is held (host not there yet; given up after 60 s, or 8 s if the host went on).
+- Scenes run on a clock, not on the lines, so the client's story clock (0x14a72f8, +0x38 = speed) runs 2x while it is
+  behind, 0.4x while it is ahead, and stops when the host pauses within 20 s of a line.
+- Areas: 0xad830 (game, slot, file) loads a save, only safe from the main menu. A client that is in the menu while the
+  host plays, in other levels for 15 s, or whose host reloaded, gets the host's newest save (autosave / begin_thread,
+  ~450 KB, 6-8 s) and loads it from its own slot `mp_host` (deleted at the next start; own saves are not touched).
+  From inside a level: pause (game+0x470 bit 12), quit to the menu (0xaf5a0), load. Skipping a step crashes the game.
+- The pause menu IS the main-menu level. A story is in memory while level 6113BD53BD411194 exists.
+- Events now also count when only the event's own level runs in both games.
+- Packet version 5. `storys <file>` dumps the state, `story 3 1` = no speed changes, `loadsave <slot> <file>` for tests.
+- Crashes in any module are noted in loneecho_mp.log ("fault ... at ...").
+- Verified with two copies on one PC (NEW GAME with Liv up to the tutorial, M-205 with its door, directly and through
+  an online room): lines start 50-95 ms after the host's, client 28 s behind at the start and level ~2 min later
+  (slower than in a headset: at 20 fps the engine's frame limit leaves only ~1.3x), areas change 0.3 s apart.
+- NOT tested: real headset, two PCs, later chapters, dialogue choices, dying, what 2x speed feels like in VR. With
+  -noaudio the tests only show when lines start, nobody has listened to them.
+
+## Whole story (2026-12-22, evening)
+- Answers: node DialogueChoice tick 0x358880, selected answer = scene system +0x1a68. The host's answer travels in the list of
+  lines; the client's node gets it selected. Presses on the client do nothing in either game (its button events are held
+  back 0.35 s while an answer is open and dropped if DialogueSelectChoice, 0x3812c0, fires).
+- Missed steps: both games autosave at the story's checkpoints. Host saved, client did not within 75 s -> it loads the host's save.
+- Saves can be named after missions ("calibrations__interrupted"): every *.radsave of the slot counts, the newest wins.
+- Objects travel by NAME (mp_names.c: level + actor + component). By index only 813 of 3,360 matched for a joined client.
+  Physics objects are moved with Echo Arena's own calls (body = 0x1579b0(0x2a03d0(..)), move = 0x181910), things that scripts move are
+  set between the steps of a frame (game vtable slot 87). Unnamed entries are no longer sent.
+- World origin: in big areas each game shifts its world to its own player; positions are sent without the shift.
+- "Same area" = at least 60% of the levels shared (they stream in at slightly different times).
+- Fixed: waking an animated thing whose area was unloaded wrote into freed memory (random script crashes); 1,024-line limit;
+  busy buttons muted for good; bursts of more than 32 events lost.
+- Starting any chapter for tests: `chapter <spawn level> <levels...> [+ <loaded but off>]` = what NEW GAME (0xadb40) does.
+- Packet version 6.
+- Checked with two copies: every one of those chapters starts and runs with both; lines, answers (all three of the ship's
+  question), areas, 97-100% of the named objects within 2 cm. NOT checked: playing the missions through (only the first
+  1-3 minutes of each chapter), dying, a real headset, two PCs, sound.
+
+## Hands, puzzles and catching up (2026-12-22, night; packet version 7)
+- What a hand holds comes from the game itself (mp_hands.c: player simulation +0xf80). Everything of that actor belongs to the
+  holder, in both directions, until 1.5 s after it was let go. Checked: both can pick up, move and throw things (within 4 cm).
+- FIXED: body+0x938 is the middle of the body, the speed is at +0x950 / +0x95c. The old build wrote the speed over the place.
+- Plugs and sockets: 221 on the station, in and out from either side in under a second.
+- Cuttable panels are grids of cells; burnt cells are sent, the same pieces come off in both games.
+- Levers, sliders, dials: one number per control (CR14InteractOutputCS), ring dials also an angle per ring, batteries +0xc.
+- Messages have names (hash of "delegate_OnEnter"): mp_events.c sorts them by who they concern. Zones, power and thrusters go only from the
+  host to the client, buttons / grabs / tools / scans both ways, a player's own death or respawn never. So the friend walking away cannot unload the host's area.
+- Questions of the scripts about the player (mp_expr.c, registration RVA 0x386e40): places, looks and thrusters are answered with the host's
+  yes or no, hands and tools count for both. 561 scripts were searched for which ones are used.
+- The host lists every event since the last save in order; the client plays them when its own story is that far (mp_story.c). Messages
+  between scripts are in the list too: what the client's scripts did not send 1.5 s after it was due is sent for them.
+  Checked: a friend who joined M-205 109 s late and did nothing went through all 10 lines and steps up to the open door.
+- Dying: only the player who dies gets a new body (5 s later), the other game goes on.
+- The friend reaching a new place first waits for the host there.

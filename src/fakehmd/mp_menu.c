@@ -14,7 +14,9 @@
 #include <stdio.h>
 #include <string.h>
 #include "mp_menu.h"
+#include "mp_bots.h"
 #include "mp_net.h"
+#include "mp_story.h"
 
 #pragma comment(lib, "gdi32.lib")
 
@@ -60,7 +62,7 @@ void Menu_FilterInput(ovrInputState* in) {
 
 // ------------------------------------------------------------------ pages
 enum { PAGE_MAIN, PAGE_JOIN, PAGE_NAME, PAGE_CODE };
-enum { B_HOST = 1000, B_JOIN, B_NAME, B_STOP, B_CLOSE, B_CONNECT, B_PASTE, B_DEL, B_CLEAR, B_BACK, B_SAVE, B_MIC, B_USEIP };
+enum { B_HOST = 1000, B_JOIN, B_NAME, B_STOP, B_CLOSE, B_CONNECT, B_PASTE, B_DEL, B_CLEAR, B_BACK, B_SAVE, B_MIC, B_USEIP, B_ADDBOT, B_DELBOT };
 typedef struct { int x, y, w, h, id, style; char text[40]; } Btn;   // style 0 normal, 1 accent, 2 warning
 typedef struct { int x, y, size, color; char text[96]; } Line;      // color 0 white, 1 dim, 2 teal, 3 amber
 typedef struct { int page, hover, nb, nl, box; char edit[64]; Btn b[48]; Line l[12]; } View;
@@ -104,8 +106,16 @@ static void BuildView(View* v) {
             AddL(v, 60, y, 44, 2, "Connected to %s", s.remoteName[0] ? s.remoteName : "your friend");
             if (s.remoteLevel == MENU_FINGERPRINT) AddL(v, 60, y + 60, 30, 1, "They are in the main menu too.");
             else AddL(v, 60, y + 60, 30, 1, "They are already in the story.");
-            AddL(v, 60, y + 104, 30, 0, "Close this, pick SINGLEPLAYER, and both load");
-            AddL(v, 60, y + 140, 30, 0, "the same part of the story to see each other.");
+            char st[96];
+            MpStory_Status(st, sizeof(st));
+            if (st[0]) AddL(v, 60, y + 104, 30, 2, "%s", st);
+            else if (s.mode == 1) {
+                AddL(v, 60, y + 104, 30, 0, "Close this, pick SINGLEPLAYER and start.");
+                AddL(v, 60, y + 140, 30, 0, "Your friend is brought to you automatically.");
+            } else {
+                AddL(v, 60, y + 104, 30, 0, "Just wait here: when they are in the story,");
+                AddL(v, 60, y + 140, 30, 0, "you are brought to them automatically.");
+            }
             if (s.viaOnline && s.voiceError[0]) AddL(v, 60, y + 196, 28, 3, "Voice: %s", s.voiceError);
             else if (s.viaOnline && s.voice == 1) AddL(v, 60, y + 196, 28, 1, "Voice chat is connecting...");
             else if (s.viaOnline && s.voice == 2) AddL(v, 60, y + 196, 28, 1, s.hearing ? "Voice chat is on. Your friend is talking." : "Voice chat is on.");
@@ -137,7 +147,12 @@ static void BuildView(View* v) {
         wsprintfA(t, "NAME: %s", s.name);
         AddB(v, 60, 550, 520, 85, B_NAME, 0, t);
         if (s.online) AddB(v, 620, 550, 520, 85, B_MIC, s.muted ? 2 : s.talking, s.muted ? "MICROPHONE: MUTED" : "MICROPHONE: ON");
-        if (s.mode) AddB(v, 330, 650, 270, 85, B_STOP, 2, "DISCONNECT");
+        if (s.mode) AddB(v, 60, 650, 520, 85, B_STOP, 2, "DISCONNECT");
+        if (s.mode == 1) {               // bots fly around where the host is; both players see them
+            wsprintfA(t, Bots_Count() < MAX_BOTS ? "ADD BOT (%d)" : "BOTS: %d", Bots_Count());
+            AddB(v, 620, 650, Bots_Count() ? 350 : 520, 85, B_ADDBOT, Bots_Count() > 0, t);
+            if (Bots_Count()) AddB(v, 990, 650, 150, 85, B_DELBOT, 0, "LESS");
+        }
         AddB(v, 960, 24, 180, 70, B_CLOSE, 0, "CLOSE");
     } else if (g_page == PAGE_CODE) {
         AddL(v, 60, 130, 32, 1, "Type the 5-letter code from your friend's HOST screen");
@@ -227,6 +242,8 @@ static void Press(int id) {
         break;
     case B_USEIP: g_page = PAGE_JOIN; break;
     case B_MIC: Mp_SetMuted(!s.muted); break;
+    case B_ADDBOT: Bots_Add(); break;
+    case B_DELBOT: Bots_Remove(); break;
     case B_NAME: lstrcpynA(g_name, s.name, sizeof(g_name)); g_page = PAGE_NAME; break;
     case B_STOP: Mp_Disconnect(); break;
     case B_CLOSE: Close(); break;

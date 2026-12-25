@@ -22,13 +22,17 @@
 #include <string.h>
 #include <stdlib.h>
 #include "mp_net.h"
+#include "mp_bots.h"
+#include "mp_anim.h"
+#include "mp_story.h"
+#include "mp_hands.h"
+#include "mp_names.h"
 #include "../photon/le_photon.h"
 
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "iphlpapi.lib")
 
 #define MP_MAGIC 0x504D454C  // 'LEMP'
-#define MP_VERSION 3  // both players need the same version
 #define MP_OBJ_MAGIC 0x4F4D454C  // 'LEMO'
 #define MP_PROBE_MAGIC 0x534D454C  // 'LEMS': samples of the host's static transforms
 #define MP_EVT_MAGIC 0x454D454C  // 'LEME': a script event to replay
@@ -52,8 +56,9 @@ typedef struct {
     unsigned int magic;
     unsigned short version;
     unsigned short count;
-    MpObj objs[MP_OBJS_PER_PACKET];
+    struct { unsigned int id; float q[4], p[3]; } objs[MP_OBJS_PER_PACKET];   // by name (mp_names.c)
 } MpObjPacket;
+#define OBJ_WIRE 32
 typedef struct {
     unsigned int magic;
     unsigned short version;
@@ -64,13 +69,14 @@ typedef struct {
 #pragma pack(pop)
 
 static CRITICAL_SECTION g_mpLock;
-static unsigned long long g_evts[32][7];
+#define MAX_EVTS 256           // an area that switches on raises dozens at once
+static unsigned long long g_evts[MAX_EVTS][7];
 static int g_evtN;
-static unsigned int g_evtSeen[64];
+static unsigned int g_evtSeen[512];
 static int g_evtSeenPos;
 static unsigned int g_evtSeq;
 static int g_host;
-static struct { MpObj o; double t; } *g_objs;  // overrides from the host, by index
+static struct { MpObj o; double t; unsigned int id; } *g_objs;  // overrides from the host, by index
 static MpObj g_probes[MP_OBJS_PER_PACKET];
 static int g_probeN;
 static double g_probeTime;
@@ -197,12 +203,16 @@ static void HandlePacket(const char* buf, int n, const struct sockaddr_in* from)
     if (n >= 8 && ((const MpObjPacket*)buf)->magic == MP_OBJ_MAGIC && g_objs) {
         const MpObjPacket* op = (const MpObjPacket*)buf;
         int cnt = op->count;
-        if (op->version == MP_VERSION && cnt <= MP_OBJS_PER_PACKET && n >= 8 + cnt * (int)sizeof(MpObj)) {
+        if (op->version == MP_VERSION && cnt <= MP_OBJS_PER_PACKET && n >= 8 + cnt * OBJ_WIRE) {
             double now = MpNow();
             EnterCriticalSection(&g_mpLock);
             for (int i = 0; i < cnt; i++) {
-                unsigned idx = op->objs[i].idx;
-                if (idx < MP_MAX_OBJECTS) { g_objs[idx].o = op->objs[i]; g_objs[idx].t = now; }
+                int idx = Names_Index(op->objs[i].id);
+                if (idx < 0 || idx >= MP_MAX_OBJECTS) continue;      // not here
+                g_objs[idx].o.idx = (unsigned short)idx;
+                memcpy(g_objs[idx].o.q, op->objs[i].q, 28);
+                g_objs[idx].id = op->objs[i].id;
+                g_objs[idx].t = now;
             }
             LeaveCriticalSection(&g_mpLock);
         }
@@ -211,26 +221,39 @@ static void HandlePacket(const char* buf, int n, const struct sockaddr_in* from)
         if (ep->version == MP_VERSION) {
             EnterCriticalSection(&g_mpLock);
             int dup = 0;
-            for (int i = 0; i < 64; i++) dup |= g_evtSeen[i] == ep->seq;
+            for (int i = 0; i < 512; i++) dup |= g_evtSeen[i] == ep->seq;
             if (!dup) {
                 g_evtSeen[g_evtSeenPos] = ep->seq;
-                g_evtSeenPos = (g_evtSeenPos + 1) % 64;
-                if (g_evtN < 32) memcpy(g_evts[g_evtN++], ep->msg, sizeof(ep->msg));
+                g_evtSeenPos = (g_evtSeenPos + 1) % 512;
+                if (g_evtN < MAX_EVTS) memcpy(g_evts[g_evtN++], ep->msg, sizeof(ep->msg));
             }
             LeaveCriticalSection(&g_mpLock);
         }
     } else if (n >= 8 && ((const MpObjPacket*)buf)->magic == MP_PROBE_MAGIC) {
         const MpObjPacket* op = (const MpObjPacket*)buf;
         int cnt = op->count;
-        if (op->version == MP_VERSION && cnt <= MP_OBJS_PER_PACKET && n >= 8 + cnt * (int)sizeof(MpObj)) {
+        if (op->version == MP_VERSION && cnt <= MP_OBJS_PER_PACKET && n >= 8 + cnt * OBJ_WIRE) {
             EnterCriticalSection(&g_mpLock);
-            memcpy(g_probes, op->objs, cnt * sizeof(MpObj));
-            g_probeN = cnt;
+            g_probeN = 0;
+            for (int i = 0; i < cnt; i++) {
+                int idx = Names_Index(op->objs[i].id);
+                if (idx < 0) continue;
+                g_probes[g_probeN].idx = (unsigned short)idx;
+                memcpy(g_probes[g_probeN++].q, op->objs[i].q, 28);
+            }
             g_probeTime = MpNow();
             LeaveCriticalSection(&g_mpLock);
             static int logged;
             if (!logged++ && g_log) g_log("mp: world samples arriving (%d)", cnt);
         }
+    } else if (((const MpObjPacket*)buf)->magic == 0x594D454C) {  // 'LEMY'
+        MpStory_Packet(buf, n);
+    } else if (((const MpObjPacket*)buf)->magic == 0x544D454C) {  // 'LEMT'
+        Hands_Packet(buf, n);
+    } else if (((const MpObjPacket*)buf)->magic == 0x424D454C) {  // 'LEMB'
+        Bots_Packet(buf, n);
+    } else if (((const MpObjPacket*)buf)->magic == 0x414D454C) {  // 'LEMA'
+        MpAnim_Packet(buf, n);
     } else if (n == (int)sizeof(MpPacket)) {
         const MpPacket* p = (const MpPacket*)buf;
         if (p->magic == MP_MAGIC && p->version == MP_VERSION) {
@@ -564,6 +587,8 @@ int Mp_GetRemote(MpPose* out, double* ageSeconds, char name[16]) {
 
 int Mp_IsHost(void) { return g_enabled && g_host; }
 
+void Mp_SendRaw(const void* d, int n) { if (g_enabled && g_mode) NetSend(d, n, 0); }
+
 static void SendObjPackets(unsigned int magic, const MpObj* objs, int n);
 void Mp_SendObjects(const MpObj* objs, int n) { SendObjPackets(MP_OBJ_MAGIC, objs, n); }
 void Mp_SendProbes(const MpObj* objs, int n) {
@@ -587,7 +612,7 @@ void Mp_SendEvent(const unsigned long long msg[7]) {
 
 void Mp_TakeEvents(void (*fn)(const unsigned long long* msg, void* ctx), void* ctx) {
     if (!g_enabled) return;
-    unsigned long long tmp[32][7];
+    static __declspec(thread) unsigned long long tmp[MAX_EVTS][7];
     EnterCriticalSection(&g_mpLock);
     int n = g_evtN;
     memcpy(tmp, g_evts, n * sizeof(tmp[0]));
@@ -611,11 +636,15 @@ static void SendObjPackets(unsigned int magic, const MpObj* objs, int n) {
     MpObjPacket p;
     p.magic = magic;
     p.version = MP_VERSION;
-    for (int i = 0; i < n; i += MP_OBJS_PER_PACKET) {
-        int c = n - i < MP_OBJS_PER_PACKET ? n - i : MP_OBJS_PER_PACKET;
-        p.count = (unsigned short)c;
-        memcpy(p.objs, objs + i, c * sizeof(MpObj));
-        NetSend(&p, 8 + c * (int)sizeof(MpObj), 0);
+    int c = 0;
+    for (int i = 0; i < n; i++) {
+        p.objs[c].id = Names_Id(objs[i].idx);
+        if (p.objs[c].id) memcpy(p.objs[c++].q, objs[i].q, 28);
+        if (c == MP_OBJS_PER_PACKET || (i == n - 1 && c)) {
+            p.count = (unsigned short)c;
+            NetSend(&p, 8 + c * OBJ_WIRE, 0);
+            c = 0;
+        }
     }
 }
 
@@ -624,6 +653,6 @@ void Mp_ForEachObject(double maxAge, void (*fn)(const MpObj* o, void* ctx), void
     double now = MpNow();
     EnterCriticalSection(&g_mpLock);
     for (int i = 0; i < MP_MAX_OBJECTS; i++)
-        if (g_objs[i].t > 0 && now - g_objs[i].t < maxAge) fn(&g_objs[i].o, ctx);
+        if (g_objs[i].t > 0 && now - g_objs[i].t < maxAge && Names_Id(i) == g_objs[i].id) fn(&g_objs[i].o, ctx);
     LeaveCriticalSection(&g_mpLock);
 }

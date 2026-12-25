@@ -22,6 +22,9 @@
 #include <string.h>
 #include "mp_net.h"
 #include "mp_menu.h"
+#include "mp_story.h"
+#include "mp_expr.h"
+int Mp_LevelSettled(unsigned long long level);      // fakehmd.c: not only just loaded (then both games raise the same things)
 
 #define RVA_SEND 0x2d5410
 #define RVA_DELIVER 0x158f80
@@ -45,6 +48,7 @@ static Dispatch_t g_dispatchT;
 
 static void (*g_log)(const char*, ...);
 static int (*g_allowed)(void);   // same levels as the other player?
+static int (*g_shared)(unsigned long long level);   // or at least this one
 static BYTE* g_exe;
 static CRITICAL_SECTION g_tagLock;
 
@@ -67,6 +71,8 @@ static void* MakeDetour(BYTE* target, const BYTE* expect, int n, void* hook) {
     return tr;
 }
 
+void* MpEvents_Detour(unsigned char* target, const unsigned char* expect, int n, void* hook) { return MakeDetour(target, expect, n, hook); }
+
 // ------------------------------------------------------------------ helpers
 static int IsScriptBus(const void* bus) {
     __try {
@@ -77,16 +83,15 @@ static int IsScriptBus(const void* bus) {
 }
 
 // Script DLLs are named like "f4a679d87ba89dd9.dll". Cache by module base.
-static HMODULE g_modCache[64];
-static char g_modIsScript[64];
-static int g_modN;
+static HMODULE g_modCache[1024];      // by address; the game has 561 scripts
+static char g_modIsScript[1024];
 static int IsScriptAddress(void* pc) {
     HMODULE m = NULL;
     if (!GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                             (LPCSTR)pc, &m) || !m)
         return 0;
-    for (int i = 0; i < g_modN; i++)
-        if (g_modCache[i] == m) return g_modIsScript[i];
+    unsigned slot = (unsigned)(((UINT64)m >> 16) * 2654435761u >> 22) & 1023;
+    if (g_modCache[slot] == m) return g_modIsScript[slot];
     char path[MAX_PATH];
     int script = 0;
     if (GetModuleFileNameA(m, path, sizeof(path))) {
@@ -100,48 +105,121 @@ static int IsScriptAddress(void* pc) {
             }
         }
     }
-    if (g_modN < 64) { g_modCache[g_modN] = m; g_modIsScript[g_modN] = (char)script; g_modN++; }
+    g_modIsScript[slot] = (char)script;
+    g_modCache[slot] = m;
     return script;
 }
 
 // ------------------------------------------------------------------ sending
+#define SEEN_N 256
+#define TAGS 256
 typedef struct { UINT64 key, payload; DWORD tick; } Tag;
-static Tag g_tags[64];
+static Tag g_tags[TAGS];
 static int g_tagPos;
-static struct { UINT64 key, payload, level; DWORD tick; } g_sent[32];
+static struct { UINT64 key, payload, level; DWORD tick; } g_sent[SEEN_N];
 static int g_sentPos;
 static long g_forwarded;
+int g_logAll;      // tests
 // Some engine messages repeat on a timer (a heartbeat every 0.5 s); those are not player actions
 // and the client raises them itself. A key forwarded 8+ times, spread over at least 4 s of a 10 s
-// window, is muted. Short bursts (several pods reacting at once) are still forwarded.
-typedef struct { UINT64 key; DWORD start; int count, muted; } Rate;
-static Rate g_rate[64];
-static int Periodic(UINT64 key, DWORD now) {
-    int free = -1;
-    for (int i = 0; i < 64; i++) {
+// window, is muted until it has been quiet for 20 s. Short bursts (several pods reacting at once) are still forwarded.
+// Counted per sender and payload: one busy tool must not mute every button of the same kind.
+typedef struct { UINT64 key; DWORD start, last; int count, muted; } Rate;
+static Rate g_rate[128];
+static int Periodic(const UINT64* m, DWORD now) {
+    UINT64 key = m[0] ^ m[1] * 3 ^ m[2] * 5 ^ m[5] * 7;
+    int free = 0;
+    for (int i = 0; i < 128; i++) {
         if (g_rate[i].key == key) {
-            if (g_rate[i].muted) return 1;
+            DWORD quiet = now - g_rate[i].last;
+            g_rate[i].last = now;
+            if (g_rate[i].muted) { if (quiet < 20000) return 1; g_rate[i].muted = 0; g_rate[i].start = now; g_rate[i].count = 0; }
             if (now - g_rate[i].start > 10000) { g_rate[i].start = now; g_rate[i].count = 0; }
             if (++g_rate[i].count >= 8 && now - g_rate[i].start >= 4000) {
                 g_rate[i].muted = 1;
-                if (g_log) g_log("events: %016llX repeats on its own - no longer forwarded", key);
+                if (g_log) g_log("events: %016llX repeats on its own - not forwarded for now", m[0]);
                 return 1;
             }
             return 0;
         }
-        if (free < 0 && !g_rate[i].key) free = i;
+        if (now - g_rate[i].last > now - g_rate[free].last) free = i;      // the oldest makes room
     }
-    if (free >= 0) { g_rate[free].key = key; g_rate[free].start = now; g_rate[free].count = 1; }
+    g_rate[free].key = key; g_rate[free].start = g_rate[free].last = now; g_rate[free].count = 1; g_rate[free].muted = 0;
     return 0;
 }
 
 typedef struct { UINT64 key, payload, level; DWORD tick; } Seen;
-static Seen g_recv[32];   // recently received from the other player
+static Seen g_recv[SEEN_N];   // recently received from the other player
 static int g_recvPos;
 static int Recently(const Seen* list, const UINT64* m, DWORD now, DWORD ms) {
-    for (int i = 0; i < 32; i++)
+    for (int i = 0; i < SEEN_N; i++)
         if (list[i].key == m[0] && list[i].payload == m[5] && list[i].level == m[4] && now - list[i].tick < ms) return 1;
     return 0;
+}
+
+// While the client is asked for an answer its button presses wait a moment: if one turns out to be an answer button
+// it is dropped (the host decides), otherwise it is sent.
+static struct { UINT64 m[7]; DWORD tick; } g_wait[16];
+static int g_waitN;
+static void Forward(const UINT64* m, DWORD now) {
+    if (Mp_IsHost()) { MpStory_HostEvent(m, 0); return; }
+    if (MpStory_ChoiceOpen()) {
+        EnterCriticalSection(&g_tagLock);
+        int k = g_waitN < 16 ? g_waitN++ : -1;
+        if (k >= 0) { memcpy(g_wait[k].m, m, 56); g_wait[k].tick = now; }
+        LeaveCriticalSection(&g_tagLock);
+        if (k >= 0) return;
+    }
+    Mp_SendEvent(m);
+}
+static void SendWaiting(DWORD now) {
+    EnterCriticalSection(&g_tagLock);
+    int w = 0;
+    for (int i = 0; i < g_waitN; i++)
+        if (now - g_wait[i].tick > 350) Mp_SendEvent(g_wait[i].m);
+        else g_wait[w++] = g_wait[i];
+    g_waitN = w;
+    LeaveCriticalSection(&g_tagLock);
+}
+void MpEvents_DropHeld(void) {
+    EnterCriticalSection(&g_tagLock);
+    g_waitN = 0;
+    LeaveCriticalSection(&g_tagLock);
+}
+
+// Messages are hashes of names ("delegate_OnEnter"). Not all of them concern the other player:
+// what each game works out for itself (plugs and cuts are synced as such, see mp_hands.c; objectives follow the scripts;
+// a player's own death, thrusters, ...),
+static const UINT64 kNever[] = {
+    0xA4C5B1E4DA7B2D3Dull, /* CanLink */ 0xA4C5B1E4C56B2D35ull, /* CanSync */
+    0x8E12A80D9392666Dull, /* CannotLink */ 0x8E12A80D8C826665ull, /* CannotSync */
+    0xA36D9C55474DA68Cull, /* OnLinked */ 0x988765B44182CC10ull, /* OnLinkChanged */
+    0xC61C5C08425C3A52ull, /* OnUnlinked */ 0x6D9AB92438063CE4ull, /* OnSeperated */
+    0xA14D86D2CE27A025ull, /* BecameActive */ 0xAF6C9D4C4543B78Dull, /* Complete */
+    0x504F81BBA48047C5ull, /* CompleteFirstTime */ 0x769BA7DAF44364E3ull, /* CompleteWhileActive */
+    0x8AB8B14645D8CD87ull, /* CompleteWhileActiveFirstTime */ 0x3AB3C6D6E6B0E989ull, /* Uncomplete */
+    0xA8709281630C5D76ull, /* UIObjectivesChanged */ 0x07BB42FA7DC0FFC8ull, /* Teleported */
+    0xF13EA67BA9302D10ull, /* HuskSpawned */ 0x271F6680354363B2ull, /* Killed */
+    0xA36D82594B49AC9Cull, /* OnReboot */ 
+     
+    0x3B8A126A9DE1BA0Eull, /* event_global_allow_death */ 0xC68389853122F6D2ull, /* event_player_recentered */
+};
+// ... and what only the host's player may cause: where he goes decides which area is loaded, what power there is, ...
+static const UINT64 kHostOnly[] = {
+    0xA4C4BFE5C5662C38ull, /* BoostOn */ 0xAE6C9F4F5D49A58Eull, /* BoostOff */
+    0xA4C9BEEFD8662624ull, /* OnEnter */ 0x271F62873C576FA2ull, /* OnExit */
+    0x2007C500B7F17160ull, /* OnPowerChanged */ 0x271F62873F5A6ABAull, /* OnFull */
+    0xA4C9BEEFDB62372Full, /* OnEmpty */ 0xDA1C5102585E2953ull, /* OnInactive */
+    0xD21144085A562B53ull, /* OnActivate */ 0xA4C8BFFAD9652624ull, /* NoPower */
+    0xD7DADC68FF22E99Bull, /* OnVisible */ 0xDF75AE2CCCFABEC1ull, /* OnInvisible */
+    0xD7CFDA75E221E68Aull, /* OnContact */ 0xA36D99515947A09Cull, /* OnImpact */
+    0xE7E66EE62EC67F88ull, /* OnHit */ 0xA36D83485B47AA86ull, /* OnStrain */
+    0xD7DED068E621F290ull, /* OnRespawn */
+};
+static int Concerns(UINT64 key) {
+    for (int i = 0; i < sizeof(kNever) / 8; i++) if (kNever[i] == key) return 0;
+    if (!Mp_IsHost()) for (int i = 0; i < sizeof(kHostOnly) / 8; i++) if (kHostOnly[i] == key) return 0;
+    return 1;
 }
 
 static UINT64 __fastcall Hook_Send(void* world, UINT64 key, UINT64 sender, UINT64 payload, UINT64 a5, UINT64 a6) {
@@ -155,11 +233,46 @@ static UINT64 __fastcall Hook_Send(void* world, UINT64 key, UINT64 sender, UINT6
             g_tags[g_tagPos].key = key;
             g_tags[g_tagPos].payload = payload;
             g_tags[g_tagPos].tick = GetTickCount();
-            g_tagPos = (g_tagPos + 1) % 64;
+            g_tagPos = (g_tagPos + 1) % TAGS;
             LeaveCriticalSection(&g_tagLock);
         }
     }
     return g_sendT(world, key, sender, payload, a5, a6);
+}
+
+// ------------------------------------------------------------------ messages from script to script
+// "The handle has been pulled", "the puzzle is solved": the other game's scripts normally find that out by themselves.
+// When they do not (they joined later, something was in another place), the story would stop there. So the host also
+// lists what his scripts send, and what the client's scripts have not sent 1.5 s after it was due is sent for them.
+#define SAID_N 2048
+typedef struct { UINT64 id; int ours, host, given; DWORD last, swallow, gave; } Said;
+static Said g_said[SAID_N];
+static struct { UINT64 m[7]; int nth; DWORD due; } g_check[256];
+static int g_checkN;
+static Said* FindSaid(const UINT64* m) {
+    UINT64 id = (m[0] ^ m[1] * 0x9E3779B97F4A7C15ull ^ m[2] * 0xC2B2AE3D27D4EB4Full ^ m[4] * 0x165667B19E3779F9ull ^ m[5] * 0x27D4EB2F165667C5ull) | 1;
+    for (unsigned h = (unsigned)(id >> 32) & (SAID_N - 1), n = 0; n < 64; h = (h + 1) & (SAID_N - 1), n++) {
+        if (g_said[h].id == id) return &g_said[h];
+        if (!g_said[h].id) { g_said[h].id = id; return &g_said[h]; }
+    }
+    return NULL;
+}
+void MpEvents_NewStory(void) { memset(g_said, 0, sizeof(g_said)); g_checkN = 0; }
+// Game thread. 1 = this message has been given to our scripts already, they must not hear it twice.
+static int ScriptSaid(const UINT64* m, DWORD now) {
+    if (m[4] == 0x6113BD53BD411194ull || m[4] == 0xAC360E41E4EDE056ull || !MpStory_Shares()) return 0;
+    Said* s = FindSaid(m);
+    if (!s) return 0;
+    if (s->swallow && now - s->swallow < 100) return 1;                  // the same one on another bus
+    if (s->last && now - s->last < 100) return 0;
+    s->last = now;
+    if (Mp_IsHost()) {
+        if (Mp_LevelSettled(m[4]) && !Periodic(m, now)) MpStory_HostEvent(m, EV_SCRIPT);
+        return 0;
+    }
+    if (s->given > 0 && now - s->gave < 60000) { s->given--; s->swallow = now; return 1; }
+    s->ours++;
+    return 0;
 }
 
 static INT64 __fastcall Hook_Deliver(void* bus, UINT64 ch, void* msg) {
@@ -169,26 +282,30 @@ static INT64 __fastcall Hook_Deliver(void* bus, UINT64 ch, void* msg) {
         __try { memcpy(c, msg, sizeof(c)); got = 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}
         if (got && Menu_TakesMessage(c)) return 0;   // a click on MULTIPLAYER opens our menu instead
     }
-    if (msg && IsScriptBus(bus) && g_allowed && g_allowed()) {
+    if (msg && IsScriptBus(bus) && g_allowed) {
         UINT64 m[7];
         int ok = 0;
         __try { memcpy(m, msg, sizeof(m)); ok = 1; } __except (EXCEPTION_EXECUTE_HANDLER) {}
-        if (ok) {
+        if (ok && (Mp_IsHost() ? MpStory_StoryLoaded() : g_allowed() || (g_shared && g_shared(m[4])))) {
             DWORD now = GetTickCount();
             int tagged = 0;
             EnterCriticalSection(&g_tagLock);
-            for (int i = 0; i < 64; i++)
+            for (int i = 0; i < TAGS; i++)
                 if (g_tags[i].key == m[0] && g_tags[i].payload == m[5] && now - g_tags[i].tick < 3000) tagged = 1;
             LeaveCriticalSection(&g_tagLock);
             int dup = Recently((const Seen*)g_sent, m, now, 500);     // one broadcast reaches several buses
+            if (!tagged && ScriptSaid(m, now)) return 0;
             int echo = Recently(g_recv, m, now, 10000);                // don't bounce it back
-            if (tagged && !dup && !echo && !Periodic(m[0], now)) {
+            int nobody = m[1] == ~0ull && m[2] == ~0ull && m[5] == ~0ull;   // the engine's own clock ticks, in every game
+            nobody |= !Concerns(m[0]) || !Mp_LevelSettled(m[4]);
+            if (g_logAll && !dup) g_log("events: seen %016llX (sender %016llX %016llX, level %016llX, payload %016llX) engine %d kept %d echo %d", m[0], m[1], m[2], m[4], m[5], tagged, nobody, echo);
+            if (tagged && !nobody && !dup && !echo && !Periodic(m, now)) {
                 g_sent[g_sentPos].key = m[0];
                 g_sent[g_sentPos].payload = m[5];
                 g_sent[g_sentPos].level = m[4];
                 g_sent[g_sentPos].tick = now;
-                g_sentPos = (g_sentPos + 1) % 32;
-                Mp_SendEvent(m);
+                g_sentPos = (g_sentPos + 1) % SEEN_N;
+                Forward(m, now);
                 g_forwarded++;
                 if (g_log) g_log("events: forwarded %016llX (sender %016llX %016llX, level %016llX, payload %016llX)",
                                  m[0], m[1], m[2], m[4], m[5]);
@@ -199,14 +316,17 @@ static INT64 __fastcall Hook_Deliver(void* bus, UINT64 ch, void* msg) {
 }
 
 // ------------------------------------------------------------------ receiving
-typedef struct { UINT64 msg[8]; DWORD tick; void* done[8]; int nDone; } Pending;
-static Pending g_pend[16];
+#define MAX_BUSES 256   // a station level has dozens of script buses; each may run an event only once
+typedef struct { UINT64 msg[8]; DWORD tick; void* done[MAX_BUSES]; int nDone; } Pending;
+#define MAX_PEND 128
+static Pending g_pend[MAX_PEND];
 static int g_pendN;
 static long g_applied;
 
 static void TakeNew(const UINT64* msg, void* ctx) {
     (void)ctx;
     DWORD now = GetTickCount();
+    if (msg[0] == EXPR_EVENT) { MpExpr_Event(msg); return; }
     if (Recently((const Seen*)g_sent, msg, now, 10000)) {   // we already did this ourselves
         if (g_log) g_log("events: %016llX already happened here - not replayed", msg[0]);
         return;
@@ -215,13 +335,39 @@ static void TakeNew(const UINT64* msg, void* ctx) {
     g_recv[g_recvPos].payload = msg[5];
     g_recv[g_recvPos].level = msg[4];
     g_recv[g_recvPos].tick = now;
-    g_recvPos = (g_recvPos + 1) % 32;
-    if (g_pendN >= 16) return;
+    g_recvPos = (g_recvPos + 1) % SEEN_N;
+    if (Mp_IsHost()) MpStory_HostEvent(msg, 1);
+    if (g_pendN >= MAX_PEND) return;
     Pending* p = &g_pend[g_pendN++];
     memset(p, 0, sizeof(*p));
     memcpy(p->msg, msg, 7 * 8);
     p->tick = GetTickCount();
     if (g_log) g_log("events: received %016llX (level %016llX, payload %016llX)", msg[0], msg[4], msg[5]);
+}
+
+static void HostScriptSaid(const UINT64* m) {       // client: the host's scripts sent this, about now in our story
+    Said* s = FindSaid(m);
+    if (!s || g_checkN >= 256) return;
+    memcpy(g_check[g_checkN].m, m, 56);
+    g_check[g_checkN].nth = ++s->host;
+    g_check[g_checkN++].due = GetTickCount();
+}
+static void CheckScripts(DWORD now) {
+    int w = 0;
+    for (int i = 0; i < g_checkN; i++) {
+        if (now - g_check[i].due < 1500) { g_check[w++] = g_check[i]; continue; }
+        Said* s = FindSaid(g_check[i].m);
+        if (!s || s->ours >= g_check[i].nth || (s->gave && now - s->gave < 3000) || g_pendN >= MAX_PEND) continue;
+        s->given++;
+        s->ours++;
+        s->gave = now;
+        Pending* p = &g_pend[g_pendN++];
+        memset(p, 0, sizeof(*p));
+        memcpy(p->msg, g_check[i].m, 56);
+        p->tick = now;
+        if (g_log) g_log("events: script message %016llX (sender %016llX %016llX, level %016llX) did not come here - given", p->msg[0], p->msg[1], p->msg[2], p->msg[4]);
+    }
+    g_checkN = w;
 }
 
 static INT64 ChannelForKey(void* bus, UINT64 key) {
@@ -238,18 +384,26 @@ static INT64 ChannelForKey(void* bus, UINT64 key) {
 static void __fastcall Hook_Dispatch(void* bus, UINT64 a2, UINT64 a3, UINT64 a4) {
     if (g_deliverT && IsScriptBus(bus)) {
         Mp_TakeEvents(TakeNew, NULL);
+        UINT64 due[7];
+        for (int k = 0, r; k < 8 && (r = MpStory_NextEvent(due)) != 0; k++) {
+            if (r == 2) HostScriptSaid(due);
+            else if (due[0] == EXPR_EVENT) MpExpr_Event(due);
+            else TakeNew(due, NULL);
+        }
+        if (g_waitN) SendWaiting(GetTickCount());
+        if (g_checkN) CheckScripts(GetTickCount());
         if (g_pendN) {
             DWORD now = GetTickCount();
             int allowed = g_allowed ? g_allowed() : 0;
             for (int i = 0; i < g_pendN; i++) {
                 Pending* p = &g_pend[i];
-                if (!allowed) continue;
+                if (!allowed && !(g_shared && g_shared(p->msg[4]))) continue;
                 int seen = 0;
                 for (int k = 0; k < p->nDone; k++) seen |= p->done[k] == bus;
                 if (seen) continue;
-                if (p->nDone < 8) p->done[p->nDone++] = bus;
                 INT64 ch = ChannelForKey(bus, p->msg[0]);
-                if (ch < 0) continue;
+                if (ch < 0 || p->nDone >= MAX_BUSES) continue;
+                p->done[p->nDone++] = bus;
                 __declspec(align(16)) UINT64 buf[8];
                 memcpy(buf, p->msg, sizeof(buf));
                 __try {
@@ -270,8 +424,9 @@ static void __fastcall Hook_Dispatch(void* bus, UINT64 a2, UINT64 a3, UINT64 a4)
 }
 
 // ------------------------------------------------------------------ install
-int MpEvents_Install(void (*logfn)(const char*, ...), int (*allowed)(void)) {
+int MpEvents_Install(void (*logfn)(const char*, ...), int (*allowed)(void), int (*shared)(unsigned long long)) {
     g_log = logfn;
+    g_shared = shared;
     g_allowed = allowed;
     g_exe = (BYTE*)GetModuleHandleA(NULL);
     InitializeCriticalSection(&g_tagLock);
